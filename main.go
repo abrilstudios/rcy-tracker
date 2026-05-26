@@ -25,7 +25,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-
 	if *listPorts {
 		for i, d := range listDestinations() {
 			fmt.Printf("[%d] %s\n", i, d.name)
@@ -61,49 +60,50 @@ func main() {
 		os.Exit(1)
 	}
 
-	cells, labels := p.cells()
 	path, _ := resolvePresetPath(*preset)
-	seq := NewSequencer(dest, p, cells, labels, path)
-
-	runTUI(seq, p, labels, dest.name)
+	seq := NewSequencer(dest, p, path)
+	runTUI(seq, p, dest.name)
 }
 
 const (
-	keyUp   = 1000
-	keyDown = 1001
+	keyUp    = 1000
+	keyDown  = 1001
+	keyLeft  = 1002
+	keyRight = 1003
 )
 
-// --- minimal TUI -----------------------------------------------------------
-
-func runTUI(seq *Sequencer, p *Preset, labels map[int]string, portName string) {
+func runTUI(seq *Sequencer, p *Preset, portName string) {
 	orig := ttyRaw()
 	cleanup := func() {
 		seq.Stop()
 		ttyRestore(orig)
-		fmt.Print("\033[?25h") // show cursor
+		fmt.Print("\033[?25h")
 	}
 	defer cleanup()
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-
 	keys := make(chan int, 16)
 	go readKeys(keys)
 
-	cursor := 0
+	curTrack, curStep := 0, 0
 	message := ""
-	fmt.Print("\033[?25l") // hide cursor
+	fmt.Print("\033[?25l")
 	ticker := time.NewTicker(33 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
-		n := seq.NumSteps()
+		nSteps := seq.NumSteps()
+		nTracks := seq.NumTracks()
+		if nSteps == 0 || nTracks == 0 {
+			return
+		}
 		select {
 		case <-sig:
 			return
 		case k := <-keys:
 			switch {
-			case k == 'q' || k == 3: // q or ctrl-c
+			case k == 'q' || k == 3:
 				return
 			case k == '\r' || k == '\n':
 				if seq.Playing() {
@@ -112,12 +112,18 @@ func runTUI(seq *Sequencer, p *Preset, labels map[int]string, portName string) {
 					seq.Start()
 				}
 			case k == keyUp || k == 'k':
-				cursor = (cursor - 1 + n) % n
+				curStep = (curStep - 1 + nSteps) % nSteps
 			case k == keyDown || k == 'j':
-				cursor = (cursor + 1) % n
-			case k == ' ': // clear
-				seq.SetCell(cursor, -1)
-				cursor = (cursor + 1) % n
+				curStep = (curStep + 1) % nSteps
+			case k == keyLeft || k == 'h':
+				curTrack = (curTrack - 1 + nTracks) % nTracks
+			case k == keyRight || k == 'l' || k == '\t':
+				curTrack = (curTrack + 1) % nTracks
+			case k == ' ':
+				seq.SetCell(curTrack, curStep, -1)
+				curStep = (curStep + 1) % nSteps
+			case k == 'm':
+				seq.ToggleMute(curTrack)
 			case k == '+' || k == '=':
 				seq.AdjustBPM(1)
 			case k == '-':
@@ -129,14 +135,11 @@ func runTUI(seq *Sequencer, p *Preset, labels map[int]string, portName string) {
 					message = "saved " + name
 				}
 			case k >= 0 && k < 256 && strings.IndexByte(entryKeys, byte(k)) >= 0:
-				idx := strings.IndexByte(entryKeys, byte(k))
-				if p.BaseNote+idx <= 127 {
-					seq.SetCell(cursor, idx)
-					cursor = (cursor + 1) % n
-				}
+				seq.SetCell(curTrack, curStep, strings.IndexByte(entryKeys, byte(k)))
+				curStep = (curStep + 1) % nSteps
 			}
 		case <-ticker.C:
-			render(seq, p, labels, portName, cursor, message)
+			render(seq, p, portName, curTrack, curStep, message)
 		}
 	}
 }
@@ -148,7 +151,7 @@ func readKeys(keys chan<- int) {
 		if err != nil {
 			return
 		}
-		if b == 27 { // ESC: maybe an arrow sequence
+		if b == 27 {
 			b2, e2 := r.ReadByte()
 			if e2 != nil {
 				return
@@ -163,6 +166,10 @@ func readKeys(keys chan<- int) {
 					keys <- keyUp
 				case 'B':
 					keys <- keyDown
+				case 'C':
+					keys <- keyRight
+				case 'D':
+					keys <- keyLeft
 				}
 				continue
 			}
@@ -173,53 +180,83 @@ func readKeys(keys chan<- int) {
 	}
 }
 
-func render(seq *Sequencer, p *Preset, labels map[int]string, portName string, cursor int, message string) {
-	cells := seq.Snapshot()
+func cellText(t TrackInfo, step int) string {
+	if step >= len(t.Cells) || t.Cells[step] < 0 {
+		return " .   --- "
+	}
+	idx := t.Cells[step]
+	g := t.Labels[idx]
+	if g == "" {
+		g = "?"
+	}
+	return fmt.Sprintf(" %-2s  %-4s", g, noteName(t.BaseNote+idx))
+}
+
+func render(seq *Sequencer, p *Preset, portName string, curTrack, curStep int, message string) {
+	tracks := seq.Snapshot()
 	spb := p.StepsPerBar
 	if spb < 1 {
 		spb = 1
 	}
-	bars := len(cells) / spb
+	nSteps := seq.NumSteps()
+	bars := nSteps / spb
 	status := "STOP"
 	if seq.Playing() {
 		status = "PLAY"
 	}
 	var sb strings.Builder
-	sb.WriteString("\033[2J\033[H") // clear + home
-	fmt.Fprintf(&sb, " rcy tracker (go)  %s  %.0f BPM  ch%d  %dx%d-grid  -> %s\r\n",
-		status, seq.BPM(), p.Channel+1, bars, spb, portName)
+	sb.WriteString("\033[2J\033[H")
+	fmt.Fprintf(&sb, " rcy tracker (go)  %s  %.0f BPM  %dx%d-grid  -> %s\r\n", status, seq.BPM(), bars, spb, portName)
 	hdr := p.Name
 	if message != "" {
 		hdr += "   [" + message + "]"
 	}
 	fmt.Fprintf(&sb, " %s\r\n", hdr)
-	cur := seq.Step()
-	for i, idx := range cells {
-		glyph := ".."
-		note := "---"
-		if idx >= 0 {
-			glyph = labels[idx]
-			note = noteName(p.BaseNote + idx)
+
+	// track header row
+	sb.WriteString("  st  ")
+	for ti, t := range tracks {
+		tag := fmt.Sprintf("ch%d", t.Channel+1)
+		if t.Muted {
+			tag = "MUTE"
 		}
+		col := fmt.Sprintf("%-9s", fmt.Sprintf("%s(%s)", t.Name, tag))
+		if ti == curTrack {
+			col = "\033[1m" + col + "\033[0m"
+		} else if t.Muted {
+			col = "\033[2m" + col + "\033[0m" // dim
+		}
+		sb.WriteString("|" + col)
+	}
+	sb.WriteString("\r\n")
+
+	cur := seq.Step()
+	for st := 0; st < nSteps; st++ {
 		marker := " "
-		if seq.Playing() && cur == i {
+		if seq.Playing() && cur == st {
 			marker = ">"
 		}
 		grid := " "
-		cell := i % spb
+		cib := st % spb
 		switch {
-		case cell == 0:
+		case cib == 0:
 			grid = "|"
-		case spb >= 4 && cell%(spb/4) == 0:
+		case spb >= 4 && cib%(spb/4) == 0:
 			grid = ":"
 		}
-		line := fmt.Sprintf("%s%s%d.%02d  %-2s  %s", marker, grid, i/spb+1, cell+1, glyph, note)
-		if i == cursor {
-			line = "\033[7m" + line + "\033[0m" // reverse video = cursor
+		fmt.Fprintf(&sb, "%s%s%d.%02d", marker, grid, st/spb+1, cib+1)
+		for ti, t := range tracks {
+			cell := cellText(t, st)
+			if ti == curTrack && st == curStep {
+				cell = "\033[7m" + cell + "\033[0m"
+			} else if t.Muted {
+				cell = "\033[2m" + cell + "\033[0m"
+			}
+			sb.WriteString("|" + cell)
 		}
-		sb.WriteString(line + "\r\n")
+		sb.WriteString("\r\n")
 	}
-	sb.WriteString("\r\n 1-9/a-g place  space clear  j/k move  enter play/stop  +/- tempo  s save  q quit\r\n")
+	sb.WriteString("\r\n 1-9/a-g place  space clear  j/k step  h/l track  m mute  enter play/stop  +/- tempo  s save  q quit\r\n")
 	os.Stdout.WriteString(sb.String())
 }
 

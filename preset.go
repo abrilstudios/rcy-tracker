@@ -7,16 +7,70 @@ import (
 	"path/filepath"
 )
 
-// Preset mirrors the JSON format read/written by the tracker (presets/tracker/*.json).
+// TrackSpec is one track in a multi-track preset: its own channel, base note,
+// glyph->index map, and bar grid. note = base_note + index, sent on channel.
+type TrackSpec struct {
+	Name     string         `json:"name"`
+	Channel  int            `json:"channel"`
+	BaseNote int            `json:"base_note"`
+	Pieces   map[string]int `json:"pieces"`
+	Bars     []string       `json:"bars"`
+}
+
+// Preset mirrors the JSON format read/written by the tracker. It supports both
+// the new multi-track form ("tracks": [...]) and the legacy single-track form
+// (top-level channel/base_note/pieces/bars).
 type Preset struct {
-	Name        string         `json:"name"`
-	BPM         float64        `json:"bpm"`
-	BaseNote    int            `json:"base_note"`
-	Channel     int            `json:"channel"`
-	StepsPerBar int            `json:"steps_per_bar"`
-	Pieces      map[string]int `json:"pieces"`
-	Notes       string         `json:"notes,omitempty"`
-	Bars        []string       `json:"bars"`
+	Name        string      `json:"name"`
+	BPM         float64     `json:"bpm"`
+	StepsPerBar int         `json:"steps_per_bar"`
+	Notes       string      `json:"notes,omitempty"`
+	Tracks      []TrackSpec `json:"tracks,omitempty"`
+
+	// legacy single-track fields (used only when Tracks is empty)
+	Channel  int            `json:"channel,omitempty"`
+	BaseNote int            `json:"base_note,omitempty"`
+	Pieces   map[string]int `json:"pieces,omitempty"`
+	Bars     []string       `json:"bars,omitempty"`
+}
+
+// trackSpecs returns the normalized track list (wrapping a legacy single-track
+// preset into one track).
+func (p *Preset) trackSpecs() []TrackSpec {
+	if len(p.Tracks) > 0 {
+		return p.Tracks
+	}
+	return []TrackSpec{{
+		Name:     "track",
+		Channel:  p.Channel,
+		BaseNote: p.BaseNote,
+		Pieces:   p.Pieces,
+		Bars:     p.Bars,
+	}}
+}
+
+// cells flattens a track's bar glyph-strings into one index per step (-1 empty)
+// and returns the glyph labels by index.
+func (t *TrackSpec) cells() (cells []int, labels map[int]string) {
+	labels = map[int]string{}
+	for g, idx := range t.Pieces {
+		labels[idx] = g
+	}
+	for _, bar := range t.Bars {
+		for _, r := range bar {
+			ch := string(r)
+			if ch == "." || ch == " " {
+				cells = append(cells, -1)
+				continue
+			}
+			if idx, ok := t.Pieces[ch]; ok {
+				cells = append(cells, idx)
+			} else {
+				cells = append(cells, -1)
+			}
+		}
+	}
+	return cells, labels
 }
 
 func writePreset(path string, p *Preset) error {
@@ -73,28 +127,4 @@ func listPresets() []string {
 		}
 	}
 	return names
-}
-
-// cells flattens the bar glyph-strings into one slice index per step
-// (-1 = empty). labels maps a slice index back to its display glyph.
-func (p *Preset) cells() (cells []int, labels map[int]string) {
-	labels = map[int]string{}
-	for g, idx := range p.Pieces {
-		labels[idx] = g
-	}
-	for _, bar := range p.Bars {
-		for _, r := range bar {
-			ch := string(r)
-			if ch == "." || ch == " " {
-				cells = append(cells, -1)
-				continue
-			}
-			if idx, ok := p.Pieces[ch]; ok {
-				cells = append(cells, idx)
-			} else {
-				cells = append(cells, -1)
-			}
-		}
-	}
-	return cells, labels
 }
