@@ -112,7 +112,6 @@ func (s *Sequencer) run(stop chan struct{}) {
 
 	nextFire := float64(nowTicks())
 	var counter int64
-	lastNote := -1
 
 	for {
 		select {
@@ -134,15 +133,12 @@ func (s *Sequencer) run(stop chan struct{}) {
 			s.curStep.Store(counter % int64(n))
 			s.mu.Unlock()
 
-			fire := uint64(nextFire)
-			if lastNote >= 0 {
-				send3(s.dest, fire, 0x80|ch, byte(lastNote), 0)
-				lastNote = -1
-			}
+			// No per-step note-off: the shared mute group chokes the previous
+			// voice on note-on, and play-to-end ignores note length. Sending a
+			// note-off here only adds MIDI-wire delay + a release-retrigger dip.
+			// (All-notes-off is sent on Stop.)
 			if idx >= 0 {
-				note := s.baseNote + idx
-				send3(s.dest, fire, 0x90|ch, byte(note), velocity)
-				lastNote = note
+				send3(s.dest, uint64(nextFire), 0x90|ch, byte(s.baseNote+idx), velocity)
 			}
 			counter++
 			nextFire += stepTicks
