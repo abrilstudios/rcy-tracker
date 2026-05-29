@@ -70,6 +70,7 @@ const (
 	keyDown  = 1001
 	keyLeft  = 1002
 	keyRight = 1003
+	colW     = 11
 )
 
 func runTUI(seq *Sequencer, p *Preset, portName string) {
@@ -119,6 +120,17 @@ func runTUI(seq *Sequencer, p *Preset, portName string) {
 				curTrack = (curTrack - 1 + nTracks) % nTracks
 			case k == keyRight || k == 'l' || k == '\t':
 				curTrack = (curTrack + 1) % nTracks
+			case k == ']':
+				seq.CyclePattern(curTrack, 1) // next pattern on this track
+			case k == '[':
+				seq.CyclePattern(curTrack, -1)
+			case k == '}':
+				seq.CycleScene(1) // next scene (all tracks)
+			case k == '{':
+				seq.CycleScene(-1)
+			case k == 'n':
+				name := seq.NewPattern(curTrack) // clone active pattern into a new slot
+				message = "new pattern " + name
 			case k == ' ':
 				seq.SetCell(curTrack, curStep, -1)
 				curStep = (curStep + 1) % nSteps
@@ -157,11 +169,20 @@ func readKeys(keys chan<- int) {
 				return
 			}
 			if b2 == '[' {
-				b3, e3 := r.ReadByte()
-				if e3 != nil {
-					return
+				// CSI: read any params until the final letter (so modified
+				// arrows like ESC [ 1 ; 2 A are consumed cleanly, not leaked).
+				var final byte
+				for {
+					c, e := r.ReadByte()
+					if e != nil {
+						return
+					}
+					if c >= '@' && c <= '~' {
+						final = c
+						break
+					}
 				}
-				switch b3 {
+				switch final {
 				case 'A':
 					keys <- keyUp
 				case 'B':
@@ -182,18 +203,27 @@ func readKeys(keys chan<- int) {
 
 func cellText(t TrackInfo, step int) string {
 	if step >= len(t.Cells) || t.Cells[step] < 0 {
-		return " .   --- "
+		return pad(" .   ---", colW)
 	}
 	idx := t.Cells[step]
 	g := t.Labels[idx]
 	if g == "" {
 		g = "?"
 	}
-	return fmt.Sprintf(" %-2s  %-4s", g, noteName(t.BaseNote+idx))
+	return pad(fmt.Sprintf(" %-2s  %-4s", g, noteName(t.BaseNote+idx)), colW)
+}
+
+// pad/truncate a plain string to exactly w columns.
+func pad(s string, w int) string {
+	if len(s) > w {
+		return s[:w]
+	}
+	return s + strings.Repeat(" ", w-len(s))
 }
 
 func render(seq *Sequencer, p *Preset, portName string, curTrack, curStep int, message string) {
 	tracks := seq.Snapshot()
+	scn := seq.SceneInfo()
 	spb := p.StepsPerBar
 	if spb < 1 {
 		spb = 1
@@ -206,25 +236,45 @@ func render(seq *Sequencer, p *Preset, portName string, curTrack, curStep int, m
 	}
 	var sb strings.Builder
 	sb.WriteString("\033[2J\033[H")
-	fmt.Fprintf(&sb, " rcy tracker (go)  %s  %.0f BPM  %dx%d-grid  -> %s\r\n", status, seq.BPM(), bars, spb, portName)
+	line := fmt.Sprintf(" rcy tracker (go)  %s  %.0f BPM  %dx%d-grid", status, seq.BPM(), bars, spb)
+	if scn.Count > 0 {
+		line += fmt.Sprintf("  scene %s(%d/%d)", scn.Name, scn.Idx+1, scn.Count)
+	}
+	line += "  -> " + portName
+	fmt.Fprintf(&sb, "%s\r\n", line)
 	hdr := p.Name
 	if message != "" {
 		hdr += "   [" + message + "]"
 	}
 	fmt.Fprintf(&sb, " %s\r\n", hdr)
 
-	// track header row
+	// track name + channel/mute row
 	sb.WriteString("  st  ")
 	for ti, t := range tracks {
 		tag := fmt.Sprintf("ch%d", t.Channel+1)
 		if t.Muted {
 			tag = "MUTE"
 		}
-		col := fmt.Sprintf("%-9s", fmt.Sprintf("%s(%s)", t.Name, tag))
+		col := pad(fmt.Sprintf("%s(%s)", t.Name, tag), colW)
 		if ti == curTrack {
 			col = "\033[1m" + col + "\033[0m"
 		} else if t.Muted {
-			col = "\033[2m" + col + "\033[0m" // dim
+			col = "\033[2m" + col + "\033[0m"
+		}
+		sb.WriteString("|" + col)
+	}
+	sb.WriteString("\r\n")
+
+	// pattern name + index row (with * when a swap is pending)
+	sb.WriteString("      ")
+	for ti, t := range tracks {
+		star := ""
+		if t.Pending {
+			star = "*"
+		}
+		col := pad(fmt.Sprintf(" %s %d/%d%s", t.PatternName, t.PatternIdx+1, t.NumPatterns, star), colW)
+		if ti == curTrack {
+			col = "\033[1m" + col + "\033[0m"
 		}
 		sb.WriteString("|" + col)
 	}
@@ -256,7 +306,8 @@ func render(seq *Sequencer, p *Preset, portName string, curTrack, curStep int, m
 		}
 		sb.WriteString("\r\n")
 	}
-	sb.WriteString("\r\n 1-9/a-g place  space clear  j/k step  h/l track  m mute  enter play/stop  +/- tempo  s save  q quit\r\n")
+	sb.WriteString("\r\n 1-9/a-g place  space clear  arrows/jk-hl move  [ ] pattern  n new(clone)  { } scene  m mute\r\n")
+	sb.WriteString(" enter play/stop  +/- tempo  s save  q quit\r\n")
 	os.Stdout.WriteString(sb.String())
 }
 

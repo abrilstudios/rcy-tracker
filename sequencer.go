@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -9,15 +10,24 @@ import (
 
 const entryKeys = "123456789abcdefg" // '1'-'9' -> idx 0-8, 'a'-'g' -> 9-15
 
-// Track is one runtime voice: its own channel, base note, cells, and glyph
-// labels. note = baseNote + cell index, sent on channel.
+// pattern is one named cell sequence in a track's bank.
+type pattern struct {
+	name  string
+	cells []int
+}
+
+// Track is one runtime voice: its own channel, base note, glyph labels, and a
+// bank of patterns. `active` is the playing pattern; `pending` latches in at the
+// next bar boundary. note = baseNote + cell index, sent on channel.
 type Track struct {
 	name     string
 	channel  int
 	baseNote int
-	cells    []int
 	labels   map[int]string
 	pieces   map[string]int // original glyph->index map, for save
+	patterns []pattern
+	active   int
+	pending  int
 	muted    bool
 }
 
@@ -31,20 +41,30 @@ func (t *Track) glyphFor(idx int) string {
 	return "?"
 }
 
+func (t *Track) cells() []int { return t.patterns[t.active].cells }
+
+// scene is a snapshot of which pattern each track plays (by index).
+type scene struct {
+	name   string
+	active []int
+}
+
 // Sequencer plays N tracks to one MIDI destination via CoreMIDI timestamp
-// scheduling. Cells are mutable for live editing, guarded by mu.
+// scheduling. Pattern/scene swaps latch at the next bar boundary. State is
+// guarded by mu against the clock goroutine.
 type Sequencer struct {
 	dest       destination
 	presetPath string
 	presetName string
 	notes      string
-	multi      bool // loaded as a multi-track preset
+	multi      bool
 
 	mu          sync.Mutex
 	tracks      []*Track
+	scenes      []scene
+	sceneIdx    int
 	bpm         float64
 	stepsPerBar int
-	steps       int // total steps (assumed equal across tracks)
 
 	playing atomic.Bool
 	curStep atomic.Int64
@@ -54,11 +74,15 @@ type Sequencer struct {
 func NewSequencer(dest destination, p *Preset, path string) *Sequencer {
 	specs := p.trackSpecs()
 	tracks := make([]*Track, 0, len(specs))
-	steps := 0
 	for _, sp := range specs {
-		cells, labels := sp.cells()
-		if len(cells) > steps {
-			steps = len(cells)
+		labels := labelsFor(sp.Pieces)
+		var pats []pattern
+		for _, ps := range sp.patternSpecs() {
+			name := ps.Name
+			if name == "" {
+				name = "main"
+			}
+			pats = append(pats, pattern{name: name, cells: barsToCells(ps.Bars, sp.Pieces)})
 		}
 		name := sp.Name
 		if name == "" {
@@ -66,20 +90,60 @@ func NewSequencer(dest destination, p *Preset, path string) *Sequencer {
 		}
 		tracks = append(tracks, &Track{
 			name: name, channel: sp.Channel, baseNote: sp.BaseNote,
-			cells: cells, labels: labels, pieces: sp.Pieces,
+			labels: labels, pieces: sp.Pieces, patterns: pats,
 		})
 	}
-	return &Sequencer{
+
+	scenes := make([]scene, 0, len(p.Scenes))
+	for _, sc := range p.Scenes {
+		scenes = append(scenes, scene{name: sc.Name, active: append([]int(nil), sc.Active...)})
+	}
+
+	s := &Sequencer{
 		dest: dest, presetPath: path, presetName: p.Name, notes: p.Notes,
-		multi: len(p.Tracks) > 0,
-		tracks: tracks, bpm: p.BPM, stepsPerBar: p.StepsPerBar, steps: steps,
+		multi:  len(p.Tracks) > 0,
+		tracks: tracks, scenes: scenes, bpm: p.BPM, stepsPerBar: p.StepsPerBar,
+	}
+	if len(scenes) > 0 {
+		s.applyScene(0)
+	}
+	return s
+}
+
+// applyScene sets each track's active+pending pattern from a scene (caller holds
+// no lock requirement; used at construction and resolved at bar latch).
+func (s *Sequencer) applyScene(idx int) {
+	if idx < 0 || idx >= len(s.scenes) {
+		return
+	}
+	s.sceneIdx = idx
+	for ti, t := range s.tracks {
+		if ti < len(s.scenes[idx].active) {
+			p := s.scenes[idx].active[ti]
+			if p >= 0 && p < len(t.patterns) {
+				t.active, t.pending = p, p
+			}
+		}
 	}
 }
 
 func (s *Sequencer) NumTracks() int { return len(s.tracks) }
-func (s *Sequencer) NumSteps() int  { return s.steps }
-func (s *Sequencer) Playing() bool  { return s.playing.Load() }
-func (s *Sequencer) Step() int      { return int(s.curStep.Load()) }
+
+// NumSteps is the max active-pattern length across tracks (for display).
+func (s *Sequencer) NumSteps() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mx := 0
+	for _, t := range s.tracks {
+		if n := len(t.cells()); n > mx {
+			mx = n
+		}
+	}
+	return mx
+}
+
+func (s *Sequencer) Playing() bool { return s.playing.Load() }
+func (s *Sequencer) Step() int     { return int(s.curStep.Load()) }
 
 func (s *Sequencer) BPM() float64 {
 	s.mu.Lock()
@@ -98,14 +162,82 @@ func (s *Sequencer) AdjustBPM(delta float64) {
 	}
 }
 
+// CyclePattern queues a pattern change on one track (latches at next bar).
+func (s *Sequencer) CyclePattern(track, delta int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if track < 0 || track >= len(s.tracks) {
+		return
+	}
+	t := s.tracks[track]
+	n := len(t.patterns)
+	if n <= 1 {
+		return
+	}
+	t.pending = ((t.pending+delta)%n + n) % n
+	if !s.playing.Load() {
+		t.active = t.pending // apply immediately when stopped
+	}
+}
+
+// NewPattern clones the cursor track's active pattern into a new slot and makes
+// it active (immediately if stopped, else latched at the next bar). Returns the
+// new pattern's name.
+func (s *Sequencer) NewPattern(track int) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if track < 0 || track >= len(s.tracks) {
+		return ""
+	}
+	t := s.tracks[track]
+	src := t.patterns[t.active]
+	clone := pattern{
+		name:  fmt.Sprintf("p%d", len(t.patterns)+1),
+		cells: append([]int(nil), src.cells...),
+	}
+	t.patterns = append(t.patterns, clone)
+	t.pending = len(t.patterns) - 1
+	if !s.playing.Load() {
+		t.active = t.pending
+	}
+	return clone.name
+}
+
+// CycleScene queues a scene change (all tracks switch at next bar).
+func (s *Sequencer) CycleScene(delta int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.scenes)
+	if n == 0 {
+		return
+	}
+	s.sceneIdx = ((s.sceneIdx+delta)%n + n) % n
+	sc := s.scenes[s.sceneIdx]
+	for ti, t := range s.tracks {
+		if ti < len(sc.active) {
+			p := sc.active[ti]
+			if p >= 0 && p < len(t.patterns) {
+				t.pending = p
+				if !s.playing.Load() {
+					t.active = p
+				}
+			}
+		}
+	}
+}
+
 // TrackInfo is a read-only snapshot for rendering.
 type TrackInfo struct {
-	Name     string
-	BaseNote int
-	Channel  int
-	Cells    []int
-	Labels   map[int]string
-	Muted    bool
+	Name        string
+	BaseNote    int
+	Channel     int
+	Cells       []int
+	Labels      map[int]string
+	Muted       bool
+	PatternName string
+	PatternIdx  int
+	NumPatterns int
+	Pending     bool // pending pattern differs from active
 }
 
 func (s *Sequencer) Snapshot() []TrackInfo {
@@ -113,16 +245,34 @@ func (s *Sequencer) Snapshot() []TrackInfo {
 	defer s.mu.Unlock()
 	out := make([]TrackInfo, len(s.tracks))
 	for i, t := range s.tracks {
-		c := make([]int, len(t.cells))
-		copy(c, t.cells)
-		out[i] = TrackInfo{Name: t.name, BaseNote: t.baseNote, Channel: t.channel,
-			Cells: c, Labels: t.labels, Muted: t.muted}
+		c := append([]int(nil), t.cells()...)
+		out[i] = TrackInfo{
+			Name: t.name, BaseNote: t.baseNote, Channel: t.channel,
+			Cells: c, Labels: t.labels, Muted: t.muted,
+			PatternName: t.patterns[t.active].name, PatternIdx: t.active,
+			NumPatterns: len(t.patterns), Pending: t.pending != t.active,
+		}
 	}
 	return out
 }
 
-// ToggleMute flips a track's mute. When muting, an all-notes-off is sent on its
-// channel so a held note doesn't hang.
+// SceneInfo for the header.
+type SceneInfo struct {
+	Name  string
+	Idx   int
+	Count int
+}
+
+func (s *Sequencer) SceneInfo() SceneInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.scenes) == 0 {
+		return SceneInfo{Count: 0}
+	}
+	return SceneInfo{Name: s.scenes[s.sceneIdx].name, Idx: s.sceneIdx, Count: len(s.scenes)}
+}
+
+// ToggleMute flips a track's mute (all-notes-off on its channel when muting).
 func (s *Sequencer) ToggleMute(track int) {
 	s.mu.Lock()
 	var ch int
@@ -138,13 +288,14 @@ func (s *Sequencer) ToggleMute(track int) {
 	}
 }
 
+// SetCell edits the active pattern of a track.
 func (s *Sequencer) SetCell(track, step, idx int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if track >= 0 && track < len(s.tracks) {
-		t := s.tracks[track]
-		if step >= 0 && step < len(t.cells) {
-			t.cells[step] = idx
+		c := s.tracks[track].cells()
+		if step >= 0 && step < len(c) {
+			c[step] = idx
 		}
 	}
 }
@@ -169,7 +320,7 @@ func (s *Sequencer) Stop() {
 	}
 	s.mu.Unlock()
 	for ch := range chans {
-		send3(s.dest, 0, 0xB0|byte(ch), 123, 0) // all notes off
+		send3(s.dest, 0, 0xB0|byte(ch), 123, 0)
 	}
 }
 
@@ -191,13 +342,24 @@ func (s *Sequencer) run(stop chan struct{}) {
 		for uint64(nextFire) <= now+lookahead {
 			fire := uint64(nextFire)
 			s.mu.Lock()
+			// Latch pending pattern swaps at the bar boundary.
+			if s.stepsPerBar > 0 && counter%int64(s.stepsPerBar) == 0 {
+				for _, t := range s.tracks {
+					t.active = t.pending
+				}
+			}
 			stepTicks := 240.0 / (s.bpm * float64(s.stepsPerBar)) * tps
+			maxLen := 0
 			for _, t := range s.tracks {
-				n := len(t.cells)
+				c := t.cells()
+				n := len(c)
+				if n > maxLen {
+					maxLen = n
+				}
 				if n == 0 || t.muted {
 					continue
 				}
-				idx := t.cells[int(counter%int64(n))]
+				idx := c[int(counter%int64(n))]
 				if idx >= 0 {
 					note := t.baseNote + idx
 					if note >= 0 && note <= 127 {
@@ -205,8 +367,8 @@ func (s *Sequencer) run(stop chan struct{}) {
 					}
 				}
 			}
-			if s.steps > 0 {
-				s.curStep.Store(counter % int64(s.steps))
+			if maxLen > 0 {
+				s.curStep.Store(counter % int64(maxLen))
 			}
 			s.mu.Unlock()
 			counter++
@@ -216,8 +378,7 @@ func (s *Sequencer) run(stop chan struct{}) {
 	}
 }
 
-// Save serializes the current tracks back to the preset JSON, preserving form
-// (multi-track vs legacy single-track) and metadata.
+// Save serializes the current tracks (all patterns) and scenes back to JSON.
 func (s *Sequencer) Save() (string, error) {
 	s.mu.Lock()
 	spb := s.stepsPerBar
@@ -230,28 +391,23 @@ func (s *Sequencer) Save() (string, error) {
 		for g, idx := range t.pieces {
 			pieces[g] = idx
 		}
-		var bars []string
-		var b []byte
-		for i := 0; i < len(t.cells); i++ {
-			if i > 0 && i%spb == 0 {
-				bars = append(bars, string(b))
-				b = b[:0]
-			}
-			idx := t.cells[i]
-			if idx < 0 {
-				b = append(b, '.')
-			} else {
-				g := t.glyphFor(idx)
-				b = append(b, g...)
-				pieces[g] = idx
-			}
+		pats := make([]PatternSpec, len(t.patterns))
+		for pi, p := range t.patterns {
+			pats[pi] = PatternSpec{Name: p.name, Bars: cellsToBars(p.cells, spb, t, pieces)}
 		}
-		if len(b) > 0 {
-			bars = append(bars, string(b))
+		spec := TrackSpec{Name: t.name, Channel: t.channel, BaseNote: t.baseNote, Pieces: pieces}
+		if len(pats) > 1 {
+			spec.Patterns = pats
+		} else {
+			spec.Bars = pats[0].Bars // legacy form for single-pattern tracks
 		}
-		specs[ti] = TrackSpec{Name: t.name, Channel: t.channel, BaseNote: t.baseNote, Pieces: pieces, Bars: bars}
+		specs[ti] = spec
 	}
-	out := &Preset{Name: s.presetName, BPM: float64(int(s.bpm + 0.5)), StepsPerBar: spb, Notes: s.notes}
+	var sceneSpecs []SceneSpec
+	for _, sc := range s.scenes {
+		sceneSpecs = append(sceneSpecs, SceneSpec{Name: sc.name, Active: append([]int(nil), sc.active...)})
+	}
+	out := &Preset{Name: s.presetName, BPM: float64(int(s.bpm + 0.5)), StepsPerBar: spb, Notes: s.notes, Scenes: sceneSpecs}
 	if s.multi || len(specs) > 1 {
 		out.Tracks = specs
 	} else {
@@ -259,6 +415,7 @@ func (s *Sequencer) Save() (string, error) {
 		out.BaseNote = specs[0].BaseNote
 		out.Pieces = specs[0].Pieces
 		out.Bars = specs[0].Bars
+		out.Tracks = nil
 	}
 	path := s.presetPath
 	s.mu.Unlock()
@@ -267,4 +424,29 @@ func (s *Sequencer) Save() (string, error) {
 		return "", err
 	}
 	return filepath.Base(path), nil
+}
+
+// cellsToBars renders a pattern's cells back to bar glyph-strings, recording any
+// new glyphs into pieces.
+func cellsToBars(cells []int, spb int, t *Track, pieces map[string]int) []string {
+	var bars []string
+	var b []byte
+	for i := 0; i < len(cells); i++ {
+		if i > 0 && i%spb == 0 {
+			bars = append(bars, string(b))
+			b = b[:0]
+		}
+		idx := cells[i]
+		if idx < 0 {
+			b = append(b, '.')
+		} else {
+			g := t.glyphFor(idx)
+			b = append(b, g...)
+			pieces[g] = idx
+		}
+	}
+	if len(b) > 0 {
+		bars = append(bars, string(b))
+	}
+	return bars
 }
