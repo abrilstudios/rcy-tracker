@@ -19,6 +19,7 @@ func main() {
 	spbOverride := flag.Int("steps-per-bar", 0, "grid resolution override")
 	listPorts := flag.Bool("list-ports", false, "list MIDI destinations and exit")
 	listPre := flag.Bool("list-presets", false, "list pattern presets and exit")
+	sync := flag.Bool("sync", false, "slave to a DAW: receive MIDI Beat Clock on a virtual port 'rcy tracker'")
 	flag.Parse()
 
 	if err := midiInit(); err != nil {
@@ -62,7 +63,15 @@ func main() {
 
 	path, _ := resolvePresetPath(*preset)
 	seq := NewSequencer(dest, p, path)
-	runTUI(seq, p, dest.name)
+
+	if *sync {
+		if err := openVirtualDest("rcy tracker"); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		go seq.RunSync(clockEvents)
+	}
+	runTUI(seq, p, dest.name, *sync)
 }
 
 const (
@@ -73,7 +82,7 @@ const (
 	colW     = 11
 )
 
-func runTUI(seq *Sequencer, p *Preset, portName string) {
+func runTUI(seq *Sequencer, p *Preset, portName string, sync bool) {
 	orig := ttyRaw()
 	cleanup := func() {
 		seq.Stop()
@@ -107,6 +116,9 @@ func runTUI(seq *Sequencer, p *Preset, portName string) {
 			case k == 'q' || k == 3:
 				return
 			case k == '\r' || k == '\n':
+				if sync {
+					break // DAW drives transport in sync mode
+				}
 				if seq.Playing() {
 					seq.Stop()
 				} else {
@@ -151,7 +163,7 @@ func runTUI(seq *Sequencer, p *Preset, portName string) {
 				curStep = (curStep + 1) % nSteps
 			}
 		case <-ticker.C:
-			render(seq, p, portName, curTrack, curStep, message)
+			render(seq, p, portName, curTrack, curStep, message, sync)
 		}
 	}
 }
@@ -221,7 +233,7 @@ func pad(s string, w int) string {
 	return s + strings.Repeat(" ", w-len(s))
 }
 
-func render(seq *Sequencer, p *Preset, portName string, curTrack, curStep int, message string) {
+func render(seq *Sequencer, p *Preset, portName string, curTrack, curStep int, message string, sync bool) {
 	tracks := seq.Snapshot()
 	scn := seq.SceneInfo()
 	spb := p.StepsPerBar
@@ -233,6 +245,9 @@ func render(seq *Sequencer, p *Preset, portName string, curTrack, curStep int, m
 	status := "STOP"
 	if seq.Playing() {
 		status = "PLAY"
+	}
+	if sync {
+		status = "SYNC:" + status // DAW-driven; PLAY/STOP reflects host transport
 	}
 	var sb strings.Builder
 	sb.WriteString("\033[2J\033[H")
@@ -307,7 +322,11 @@ func render(seq *Sequencer, p *Preset, portName string, curTrack, curStep int, m
 		sb.WriteString("\r\n")
 	}
 	sb.WriteString("\r\n 1-9/a-g place  space clear  arrows/jk-hl move  [ ] pattern  n new(clone)  { } scene  m mute\r\n")
-	sb.WriteString(" enter play/stop  +/- tempo  s save  q quit\r\n")
+	if sync {
+		sb.WriteString(" SYNC: DAW drives transport (route Logic clock -> 'rcy tracker')   s save  q quit\r\n")
+	} else {
+		sb.WriteString(" enter play/stop  +/- tempo  s save  q quit\r\n")
+	}
 	os.Stdout.WriteString(sb.String())
 }
 

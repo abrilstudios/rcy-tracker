@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // Save -> reload reproduces the same bars for a single-track preset.
@@ -105,6 +106,38 @@ func TestPatternBankCycle(t *testing.T) {
 	if got.Cells[0] != 1 { // 's' at step 0 in fill
 		t.Errorf("active pattern cells not switched: %v", got.Cells)
 	}
+}
+
+// Sync transport: FA starts (first clock = downbeat = step 0), clocks advance
+// steps every 96/stepsPerBar ticks, FC stops.
+func TestSyncTransport(t *testing.T) {
+	p := &Preset{
+		Name: "s", BPM: 172, StepsPerBar: 8, // 8th grid => 12 clocks/step
+		BaseNote: 36, Channel: 0,
+		Pieces: map[string]int{"k": 0},
+		Bars:   []string{"k.k.k.k."},
+	}
+	seq := NewSequencer(destination{}, p, "")
+	ch := make(chan clockEvent, 512)
+	go seq.RunSync(ch)
+
+	send := func(ev clockEvent) { ch <- ev; time.Sleep(time.Millisecond) }
+	send(clockEvent{status: 0xFA})
+	if !seq.Playing() {
+		t.Fatal("not playing after FA")
+	}
+	// 25 clocks: ticks 0..24 -> step boundaries at 0, 12, 24 -> step index 2.
+	for i := 0; i < 25; i++ {
+		send(clockEvent{status: 0xF8})
+	}
+	if got := seq.Step(); got != 2 {
+		t.Errorf("after 25 clocks expected step 2, got %d", got)
+	}
+	send(clockEvent{status: 0xFC})
+	if seq.Playing() {
+		t.Error("still playing after FC")
+	}
+	close(ch)
 }
 
 // NewPattern on a single-pattern track clones it into a 2nd slot and switches.

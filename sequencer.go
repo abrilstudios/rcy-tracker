@@ -313,6 +313,71 @@ func (s *Sequencer) Stop() {
 		return
 	}
 	close(s.stopCh)
+	s.allNotesOff()
+}
+
+const velocity = 100
+
+// emitStep latches pending swaps at the bar boundary, then sends the notes for
+// the given global step counter at host-time `fire`. Shared by the internal
+// clock and the DAW-sync loop.
+func (s *Sequencer) emitStep(counter int64, fire uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stepsPerBar > 0 && counter%int64(s.stepsPerBar) == 0 {
+		for _, t := range s.tracks {
+			t.active = t.pending
+		}
+	}
+	maxLen := 0
+	for _, t := range s.tracks {
+		c := t.cells()
+		n := len(c)
+		if n > maxLen {
+			maxLen = n
+		}
+		if n == 0 || t.muted {
+			continue
+		}
+		idx := c[int(counter%int64(n))]
+		if idx >= 0 {
+			note := t.baseNote + idx
+			if note >= 0 && note <= 127 {
+				send3(s.dest, fire, 0x90|byte(t.channel&0x0F), byte(note), velocity)
+			}
+		}
+	}
+	if maxLen > 0 {
+		s.curStep.Store(counter % int64(maxLen))
+	}
+}
+
+func (s *Sequencer) run(stop chan struct{}) {
+	tps := float64(ticksPerSec())
+	lookahead := uint64(0.05 * tps)
+	nextFire := float64(nowTicks())
+	var counter int64
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		now := nowTicks()
+		for uint64(nextFire) <= now+lookahead {
+			s.mu.Lock()
+			stepTicks := 240.0 / (s.bpm * float64(s.stepsPerBar)) * tps
+			s.mu.Unlock()
+			s.emitStep(counter, uint64(nextFire))
+			counter++
+			nextFire += stepTicks
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// allNotesOff silences every channel in use (used on stop).
+func (s *Sequencer) allNotesOff() {
 	s.mu.Lock()
 	chans := map[int]bool{}
 	for _, t := range s.tracks {
@@ -324,57 +389,58 @@ func (s *Sequencer) Stop() {
 	}
 }
 
-func (s *Sequencer) run(stop chan struct{}) {
-	tps := float64(ticksPerSec())
-	lookahead := uint64(0.05 * tps)
-	const velocity = 100
+// ticksPerStep is MIDI clocks (24 PPQ) per grid step: 96 clocks/bar / steps.
+func (s *Sequencer) ticksPerStep() int64 {
+	if s.stepsPerBar <= 0 {
+		return 6
+	}
+	t := int64(96 / s.stepsPerBar)
+	if t < 1 {
+		t = 1
+	}
+	return t
+}
 
-	nextFire := float64(nowTicks())
-	var counter int64
-
-	for {
-		select {
-		case <-stop:
-			return
-		default:
+// RunSync slaves the sequencer to incoming MIDI Beat Clock from `events`
+// (the DAW). Steps fire on tick boundaries at each tick's host timestamp, so
+// timing is owned by the DAW's clock, not our process scheduling.
+func (s *Sequencer) RunSync(events <-chan clockEvent) {
+	tps := s.ticksPerStep()
+	var tickCount int64
+	expectFirst := false
+	for ev := range events {
+		switch ev.status {
+		case 0xFA: // start: reset to top, next clock is tick 0
+			expectFirst = true
+			s.playing.Store(true)
+		case 0xFB: // continue
+			s.playing.Store(true)
+		case 0xFC: // stop
+			s.playing.Store(false)
+			s.allNotesOff()
+		case 0xF8: // clock tick
+			if !s.playing.Load() {
+				continue
+			}
+			if expectFirst {
+				tickCount = 0
+				expectFirst = false
+			} else {
+				tickCount++
+			}
+			if tickCount%tps == 0 {
+				fire := ev.ts
+				if fire == 0 {
+					fire = nowTicks()
+				}
+				s.emitStep(tickCount/tps, fire)
+			}
+		case 0xF2: // song position pointer: position in MIDI beats (16th notes)
+			beats := int64(ev.d1) | int64(ev.d2)<<7
+			// 16th note = 6 clocks; align tickCount so the next tick lands right.
+			tickCount = beats*6 - 1
+			expectFirst = false
 		}
-		now := nowTicks()
-		for uint64(nextFire) <= now+lookahead {
-			fire := uint64(nextFire)
-			s.mu.Lock()
-			// Latch pending pattern swaps at the bar boundary.
-			if s.stepsPerBar > 0 && counter%int64(s.stepsPerBar) == 0 {
-				for _, t := range s.tracks {
-					t.active = t.pending
-				}
-			}
-			stepTicks := 240.0 / (s.bpm * float64(s.stepsPerBar)) * tps
-			maxLen := 0
-			for _, t := range s.tracks {
-				c := t.cells()
-				n := len(c)
-				if n > maxLen {
-					maxLen = n
-				}
-				if n == 0 || t.muted {
-					continue
-				}
-				idx := c[int(counter%int64(n))]
-				if idx >= 0 {
-					note := t.baseNote + idx
-					if note >= 0 && note <= 127 {
-						send3(s.dest, fire, 0x90|byte(t.channel&0x0F), byte(note), velocity)
-					}
-				}
-			}
-			if maxLen > 0 {
-				s.curStep.Store(counter % int64(maxLen))
-			}
-			s.mu.Unlock()
-			counter++
-			nextFire += stepTicks
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
 }
 

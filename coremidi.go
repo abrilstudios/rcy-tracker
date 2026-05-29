@@ -48,12 +48,44 @@ static OSStatus send3(MIDIEndpointRef dest, uint64_t ts, Byte a, Byte b, Byte c)
     if (pkt == NULL) return -1;
     return MIDISend(g_port, dest, pktList);
 }
+
+// --- virtual destination (DAW -> us) ---------------------------------------
+// goClockEvent is implemented in Go (//export). The CoreMIDI read callback
+// forwards each system-realtime byte (and SPP) with the packet's host timestamp.
+extern void goClockEvent(unsigned char status, unsigned char d1, unsigned char d2, unsigned long long ts);
+
+static void readProc(const MIDIPacketList *pktList, void *readConRef, void *srcConRef) {
+    const MIDIPacket *pkt = &pktList->packet[0];
+    for (unsigned i = 0; i < pktList->numPackets; i++) {
+        UInt64 ts = pkt->timeStamp;
+        const Byte *d = pkt->data;
+        for (UInt16 j = 0; j < pkt->length; j++) {
+            Byte b = d[j];
+            if (b >= 0xF8) {                       // system realtime, single byte
+                goClockEvent(b, 0, 0, ts);
+            } else if (b == 0xF2 && j + 2 < pkt->length) { // song position pointer
+                goClockEvent(0xF2, d[j+1], d[j+2], ts);
+                j += 2;
+            }
+        }
+        pkt = MIDIPacketNext(pkt);
+    }
+}
+
+static MIDIEndpointRef g_virt = 0;
+static OSStatus open_virtual_dest(const char *name) {
+    CFStringRef n = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+    OSStatus st = MIDIDestinationCreate(g_client, n, readProc, NULL, &g_virt);
+    CFRelease(n);
+    return st;
+}
 */
 import "C"
 
 import (
 	"fmt"
 	"strings"
+	"unsafe"
 )
 
 // midiInit sets up the host timebase and a CoreMIDI output port.
@@ -112,4 +144,36 @@ func nowTicks() uint64    { return uint64(C.now_ticks()) }
 // send3 sends a 3-byte message to dest at host-time ts (0 = immediate).
 func send3(dest destination, ts uint64, a, b, c byte) {
 	C.send3(dest.ref, C.uint64_t(ts), C.Byte(a), C.Byte(b), C.Byte(c))
+}
+
+// --- DAW clock input -------------------------------------------------------
+
+// clockEvent is one decoded MIDI system message with its host-time timestamp.
+type clockEvent struct {
+	status byte
+	d1, d2 byte
+	ts     uint64
+}
+
+// clockEvents carries events from the CoreMIDI read callback to the sync loop.
+// Buffered + non-blocking send: if the consumer stalls we drop ticks rather than
+// block the realtime callback (the next FA/clock re-anchors anyway).
+var clockEvents = make(chan clockEvent, 256)
+
+//export goClockEvent
+func goClockEvent(status, d1, d2 C.uchar, ts C.ulonglong) {
+	select {
+	case clockEvents <- clockEvent{byte(status), byte(d1), byte(d2), uint64(ts)}:
+	default:
+	}
+}
+
+// openVirtualDest creates a CoreMIDI virtual destination the DAW can route to.
+func openVirtualDest(name string) error {
+	cs := C.CString(name)
+	defer C.free(unsafe.Pointer(cs))
+	if st := C.open_virtual_dest(cs); st != C.noErr {
+		return fmt.Errorf("CoreMIDI open_virtual_dest failed: %d", int(st))
+	}
+	return nil
 }
