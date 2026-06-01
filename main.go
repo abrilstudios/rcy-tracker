@@ -20,7 +20,12 @@ func main() {
 	listPorts := flag.Bool("list-ports", false, "list MIDI destinations and exit")
 	listPre := flag.Bool("list-presets", false, "list pattern presets and exit")
 	sync := flag.Bool("sync", false, "slave to a DAW: receive MIDI Beat Clock on a virtual port 'rcy tracker'")
+	presetDirFlag := flag.String("preset-dir", "", "directory bare preset names resolve in (default: ./presets)")
 	flag.Parse()
+
+	if *presetDirFlag != "" {
+		presetDir = *presetDirFlag
+	}
 
 	if err := midiInit(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

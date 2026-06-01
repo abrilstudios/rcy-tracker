@@ -1,0 +1,9 @@
+{
+  "name": "example",
+  "bpm": 172,
+  "base_note": 36,
+  "channel": 0,
+  "steps_per_bar": 8,
+  "pieces": {"k": 0, "s": 1, "c": 2, "b": 3},
+  "bars": ["b..b..b.", "b..b..b.", "b..b..b.", "b..b..c."]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "example - rolling break",
+  "bpm": 172,
+  "base_note": 36,
+  "channel": 0,
+  "steps_per_bar": 8,
+  "pieces": {"k": 0, "s": 1, "c": 2, "b": 3},
+  "notes": "Minimal demo preset. Real jungle pattern sets live in the rcy repo (presets/tracker); point at them with --preset-dir.",
+  "bars": ["b..b..b.", "b..b..b.", "b..b..b.", "b..b..c."]
+}

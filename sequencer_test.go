@@ -9,7 +9,7 @@ import (
 
 // Save -> reload reproduces the same bars for a single-track preset.
 func TestSaveRoundTripSingleTrack(t *testing.T) {
-	src := "../../presets/tracker/06_original_nuttah.json"
+	src := "testdata/example.json"
 	p, err := loadPreset(src)
 	if err != nil {
 		t.Fatalf("load: %v", err)

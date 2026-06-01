@@ -110,7 +110,10 @@ func writePreset(path string, p *Preset) error {
 	return os.WriteFile(path, append(data, '\n'), 0o644)
 }
 
-const presetDir = "presets/tracker"
+// presetDir is where bare preset names resolve. Override with --preset-dir
+// (e.g. point it at an rcy checkout's presets/tracker). Full .json paths always
+// work regardless of this.
+var presetDir = "presets"
 
 func resolvePresetPath(nameOrPath string) (string, error) {
 	if filepath.Ext(nameOrPath) == ".json" {
