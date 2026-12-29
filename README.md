@@ -91,12 +91,41 @@ every hit at velocity 100 and no note-off.
   "len":  ["2...2.......2..."] }
 ```
 
+### Exact lengths and pitch wheel: `len_at`, `bend_at`
+Two optional objects beside `bars`, keyed by position `"bar:step"`, both
+counted from 1 (`"2:5"` is the fifth step of the second bar):
+
+- `len_at`: that hit's length in steps, as a number. It can be a fraction
+  (`0.667`) or longer than a `len` character allows (`48`, or more than the
+  pattern, in which case the note carries over the loop). It overrides `len`
+  and `gate` for that hit.
+- `bend_at`: a pitch wheel value sent on the track's channel at that step,
+  whether or not the step has a hit. The value is an offset from centre,
+  -8192 to 8191; 0 is centre. How far that bends is the sampler's bend range.
+  On a step that also has a hit, the wheel moves before the note-on and after
+  the release of a whole-step note ending there, so a reset to 0 lands between
+  two notes. The wheel is centred when the transport stops. A muted track sends
+  no wheel.
+
+```json
+{ "name": "tail", "channel": 2, "base_note": 36, "gate": 6,
+  "pieces": {"b": 0},
+  "bars": ["b...............", "................"],
+  "len_at":  {"1:1": 28},
+  "bend_at": {"1:1": 0, "1:9": -2048, "2:1": -4096, "2:13": 0} }
+```
+
+A position that is not `bar:step` or lies outside the pattern, a length that
+is not positive, or a bend outside the range stops the preset from loading,
+with a message naming the track and pattern. See
+`presets/holds-and-bends.json`.
+
 Where the note-off lands depends on the length:
 
-- A whole number of steps (any `len`, or a whole `gate`): the note ends when
+- A whole number of steps (any `len`, or a whole `gate` or `len_at`): the note ends when
   that later step arrives, stamped 1 microsecond before the step. It cannot cut
   a new note on the same key, whatever the tempo did in between.
-- A fraction (`gate` of 0.5, 1.5 and so on): the end is predicted at the
+- A fraction (`gate` or `len_at` of 0.5, 1.5 and so on): the end is predicted at the
   note-on as length times the current step duration. If the tempo speeds up
   during the note, a predicted end can fall after the next note-on.
 

@@ -18,6 +18,10 @@ type pattern struct {
 	cells []int
 	vels  []int
 	lens  []int
+	// lenAt overrides the length of the hit on a step, in steps (any positive
+	// number). bendAt is a pitch wheel offset from centre to send on a step.
+	lenAt  map[int]float64
+	bendAt map[int]int
 }
 
 // Track is one runtime voice: its own channel, base note, glyph labels, and a
@@ -85,6 +89,7 @@ type Sequencer struct {
 	qseq  uint64
 	held  []heldNote       // whole-step notes waiting for their end step
 	open  map[keyID]uint64 // keys with a note-on sent and no note-off yet -> note-on time
+	bent  map[byte]bool    // channels whose pitch wheel was last sent off centre
 	// manualDispatch stops events leaving on their own; tests set it and call
 	// drain, so what is sent does not depend on wall-clock time.
 	manualDispatch bool
@@ -105,6 +110,8 @@ func NewSequencer(dest destination, p *Preset, path string) *Sequencer {
 			pats = append(pats, pattern{
 				name: name, cells: cells,
 				vels: rowsToVels(ps.Vel, len(cells)), lens: rowsToLens(ps.Len, len(cells)),
+				lenAt:  lenAtToSteps(ps.LenAt, p.StepsPerBar, len(cells)),
+				bendAt: bendAtToSteps(ps.BendAt, p.StepsPerBar, len(cells)),
 			})
 		}
 		name := sp.Name
@@ -141,6 +148,7 @@ func NewSequencer(dest destination, p *Preset, path string) *Sequencer {
 	}
 	s.send = func(ts uint64, a, b, c byte) { send3(s.dest, ts, a, b, c) }
 	s.open = map[keyID]uint64{}
+	s.bent = map[byte]bool{}
 	go s.dispatch()
 	if len(scenes) > 0 {
 		s.applyScene(0)
@@ -234,6 +242,18 @@ func (s *Sequencer) NewPattern(track int) string {
 		cells: append([]int(nil), src.cells...),
 		vels:  append([]int(nil), src.vels...),
 		lens:  append([]int(nil), src.lens...),
+	}
+	if len(src.lenAt) > 0 {
+		clone.lenAt = map[int]float64{}
+		for k, v := range src.lenAt {
+			clone.lenAt[k] = v
+		}
+	}
+	if len(src.bendAt) > 0 {
+		clone.bendAt = map[int]int{}
+		for k, v := range src.bendAt {
+			clone.bendAt[k] = v
+		}
 	}
 	t.patterns = append(t.patterns, clone)
 	t.pending = len(t.patterns) - 1
@@ -450,6 +470,12 @@ func (s *Sequencer) handoffDue(limit uint64) {
 			s.open[k] = m.ts
 		case m.a&0xF0 == 0x80 || m.a&0xF0 == 0x90:
 			delete(s.open, k)
+		case m.a&0xF0 == 0xE0:
+			if int(m.b)|int(m.c)<<7 == bendCentre {
+				delete(s.bent, m.a&0x0F)
+			} else {
+				s.bent[m.a&0x0F] = true
+			}
 		}
 		n++
 	}
@@ -489,6 +515,11 @@ func (s *Sequencer) halt(allOff bool) {
 		}
 		s.send(ts, 0x80|k.ch, k.note, 0)
 		delete(s.open, k)
+	}
+	// A wheel left off centre would detune whatever plays the channel next.
+	for ch := range s.bent {
+		s.send(0, 0xE0|ch, byte(bendCentre&0x7F), byte(bendCentre>>7))
+		delete(s.bent, ch)
 	}
 	if allOff {
 		chans := map[int]bool{}
@@ -554,6 +585,13 @@ func (s *Sequencer) emitStepLocked(counter int64, fire uint64, stepTicks float64
 			continue
 		}
 		step := int(counter % int64(n))
+		ch := byte(t.channel & 0x0F)
+		// The wheel moves before this step's note-on and after the release of a
+		// whole-step note ending here, so a reset lands between the two notes.
+		if b, ok := p.bendAt[step]; ok {
+			w := b + bendCentre
+			s.schedule(fire, 0xE0|ch, byte(w&0x7F), byte(w>>7))
+		}
 		idx := c[step]
 		if idx < 0 {
 			continue
@@ -570,7 +608,9 @@ func (s *Sequencer) emitStepLocked(counter int64, fire uint64, stepTicks float64
 		if step < len(p.lens) && p.lens[step] > 0 {
 			length = float64(p.lens[step])
 		}
-		ch := byte(t.channel & 0x0F)
+		if v, ok := p.lenAt[step]; ok {
+			length = v
+		}
 		s.schedule(fire, 0x90|ch, byte(note), byte(vel))
 		switch {
 		case length <= 0:
@@ -741,6 +781,7 @@ func (s *Sequencer) Save() (string, error) {
 			pats[pi] = PatternSpec{
 				Name: p.name, Bars: cellsToBars(p.cells, spb, t, pieces),
 				Vel: velsToRows(p.vels, spb), Len: lensToRows(p.lens, spb),
+				LenAt: stepsToLenAt(p.lenAt, spb), BendAt: stepsToBendAt(p.bendAt, spb),
 			}
 		}
 		spec := TrackSpec{Name: t.name, Channel: t.channel, BaseNote: t.baseNote, Pieces: pieces}
@@ -755,6 +796,7 @@ func (s *Sequencer) Save() (string, error) {
 		} else {
 			spec.Bars = pats[0].Bars // legacy form for single-pattern tracks
 			spec.Vel, spec.Len = pats[0].Vel, pats[0].Len
+			spec.LenAt, spec.BendAt = pats[0].LenAt, pats[0].BendAt
 		}
 		specs[ti] = spec
 	}
@@ -773,6 +815,7 @@ func (s *Sequencer) Save() (string, error) {
 		out.Pieces = specs[0].Pieces
 		out.Bars = specs[0].Bars
 		out.Vel, out.Len = specs[0].Vel, specs[0].Len
+		out.LenAt, out.BendAt = specs[0].LenAt, specs[0].BendAt
 		out.Velocity, out.Gate = specs[0].Velocity, specs[0].Gate
 		out.Tracks = nil
 	}

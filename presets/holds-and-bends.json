@@ -1,0 +1,28 @@
+{
+  "name": "holds and bends - len_at and bend_at",
+  "bpm": 166,
+  "steps_per_bar": 16,
+  "notes": "len_at gives one hit a length as a number: a fraction of a step, or a hold longer than a len character allows. bend_at moves the pitch wheel on a step, with or without a hit. Positions are bar:step, counted from 1.",
+  "tracks": [
+    {
+      "name": "break",
+      "channel": 0,
+      "base_note": 60,
+      "gate": 0.5,
+      "pieces": {"a": 2, "b": 15, "c": 29},
+      "bars": ["a...b...c.......", "a...b...c......."],
+      "vel":  ["9...8...6.......", "9...8...6......."],
+      "len_at": {"1:5": 0.667, "1:9": 0.833, "2:5": 0.667, "2:9": 0.833}
+    },
+    {
+      "name": "tail",
+      "channel": 2,
+      "base_note": 36,
+      "gate": 6,
+      "pieces": {"b": 0},
+      "bars": ["b...............", "................"],
+      "len_at": {"1:1": 28},
+      "bend_at": {"1:1": 0, "1:9": -2048, "2:1": -4096, "2:13": 0}
+    }
+  ]
+}
