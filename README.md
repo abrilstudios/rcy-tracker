@@ -57,9 +57,11 @@ long step.
 ## Stopping
 Events wait in the tracker's own queue and are given to CoreMIDI 10 ms before
 their time (`--handoff-ms`). Stop drops what is still queued, sends a note-off
-for every key that is sounding and then all-notes-off on each channel in use.
+for every key that is sounding, centres any pitch wheel left bent and then
+sends all-notes-off on each channel in use.
 A note due within the handoff time of the stop has already left and cannot be
-recalled; it is followed at once by its note-off. CoreMIDI offers no way to
+recalled; it is followed at once by its note-off. The same holds for a wheel
+value: the reset is stamped just after it. CoreMIDI offers no way to
 take back one client's events without cancelling every client's events for
 that port.
 
@@ -128,6 +130,16 @@ Where the note-off lands depends on the length:
 - A fraction (`gate` or `len_at` of 0.5, 1.5 and so on): the end is predicted at the
   note-on as length times the current step duration. If the tempo speeds up
   during the note, a predicted end can fall after the next note-on.
+
+A key holds one note at a time. MIDI names a note by channel and key only, so
+when a hit lands on a key that an earlier note is still holding (a `len_at`
+longer than the loop, for example), the earlier note is released just before
+the new attack and its own later release is withdrawn; the new note then runs
+its full length. Left in place, that later release would end the new note
+early. A different key is not affected, so a long hold under other notes still
+works. One exception: a fractional length whose predicted end falls within the
+handoff time (10 ms) after the new attack has already been given to CoreMIDI
+and still arrives.
 
 Velocity and length are set in the JSON; the terminal UI keeps them on
 save but has no keys to edit them. See `presets/accents.json`.
