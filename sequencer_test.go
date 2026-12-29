@@ -227,3 +227,119 @@ func TestPatternSceneRoundTrip(t *testing.T) {
 		t.Errorf("scenes lost: %+v", r.Scenes)
 	}
 }
+
+type sentMsg struct {
+	ts      uint64
+	a, b, c byte
+}
+
+// capture replaces the sequencer's MIDI output with a recorder.
+func capture(seq *Sequencer) *[]sentMsg {
+	var out []sentMsg
+	seq.send = func(ts uint64, a, b, c byte) { out = append(out, sentMsg{ts, a, b, c}) }
+	return &out
+}
+
+// A preset with no vel, len, velocity or gate sends note-ons only, at 100.
+func TestLegacyPresetSendsNoteOnOnly(t *testing.T) {
+	p := &Preset{
+		Name: "l", BPM: 165, StepsPerBar: 4, BaseNote: 60, Channel: 2,
+		Pieces: map[string]int{"k": 0, "s": 1},
+		Bars:   []string{"k.sk"},
+	}
+	seq := NewSequencer(destination{}, p, "")
+	got := capture(seq)
+	for i := int64(0); i < 4; i++ {
+		seq.emitStep(i, uint64(1000+i*100), 100)
+	}
+	want := []sentMsg{{1000, 0x92, 60, 100}, {1200, 0x92, 61, 100}, {1300, 0x92, 60, 100}}
+	if !reflect.DeepEqual(*got, want) {
+		t.Errorf("got %v\nwant %v", *got, want)
+	}
+}
+
+// vel sets velocity per step; len and gate set where the note-off lands.
+func TestVelocityAndLength(t *testing.T) {
+	p := &Preset{
+		Name: "v", BPM: 165, StepsPerBar: 4,
+		Tracks: []TrackSpec{{
+			Name: "d", Channel: 0, BaseNote: 60, Velocity: 90, Gate: 0.5,
+			Pieces: map[string]int{"k": 0},
+			Bars:   []string{"kkk."},
+			Vel:    []string{"9.3."},
+			Len:    []string{".2.."},
+		}},
+	}
+	seq := NewSequencer(destination{}, p, "")
+	got := capture(seq)
+	const step = 1_000_000.0 // host ticks per step, large so the lead is visible
+	lead := uint64(noteOffLeadSec * float64(ticksPerSec()))
+	for i := int64(0); i < 4; i++ {
+		seq.emitStep(i, uint64(float64(i)*step), step)
+	}
+	want := []sentMsg{
+		{0, 0x90, 60, 127}, {500_000 - lead, 0x80, 60, 0}, // level 9, gate 0.5
+		{1_000_000, 0x90, 60, 90}, {3_000_000 - lead, 0x80, 60, 0}, // track velocity, len 2
+		{2_000_000, 0x90, 60, 43}, {2_500_000 - lead, 0x80, 60, 0}, // level 3, gate 0.5
+	}
+	if !reflect.DeepEqual(*got, want) {
+		t.Errorf("got %v\nwant %v", *got, want)
+	}
+}
+
+// A note that lasts exactly one step ends before the same key's next note-on,
+// with the timestamps the internal clock produces at an awkward tempo.
+func TestNoteOffPrecedesNextNoteOn(t *testing.T) {
+	p := &Preset{
+		Name: "o", BPM: 165, StepsPerBar: 16, BaseNote: 60,
+		Pieces: map[string]int{"k": 0},
+		Bars:   []string{"kkkkkkkkkkkkkkkk"},
+		Gate:   1,
+	}
+	seq := NewSequencer(destination{}, p, "")
+	got := capture(seq)
+	stepTicks := 240.0 / (165.0 * 16) * float64(ticksPerSec())
+	next := 123456789.0
+	for i := int64(0); i < 2000; i++ {
+		seq.emitStep(i, uint64(next), stepTicks)
+		next += stepTicks
+	}
+	var lastOff uint64
+	for _, m := range *got {
+		switch m.a & 0xF0 {
+		case 0x80:
+			lastOff = m.ts
+		case 0x90:
+			if lastOff != 0 && lastOff >= m.ts {
+				t.Fatalf("note-off at %d does not precede note-on at %d", lastOff, m.ts)
+			}
+		}
+	}
+}
+
+// vel, len, velocity and gate survive save and reload.
+func TestVelLenRoundTrip(t *testing.T) {
+	p := &Preset{
+		Name: "r", BPM: 170, StepsPerBar: 8,
+		Tracks: []TrackSpec{{
+			Name: "d", Channel: 1, BaseNote: 36, Velocity: 80, Gate: 0.5,
+			Pieces: map[string]int{"k": 0, "s": 1},
+			Patterns: []PatternSpec{
+				{Name: "a", Bars: []string{"k.s.k.s.", "kks.k.s."}, Vel: []string{"9.5.....", ".3......"}, Len: []string{"2.......", "......c."}},
+				{Name: "b", Bars: []string{"k......."}},
+			},
+		}},
+	}
+	tmp := filepath.Join(t.TempDir(), "vl.json")
+	seq := NewSequencer(destination{}, p, tmp)
+	if _, err := seq.Save(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	re, err := loadPreset(tmp)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if !reflect.DeepEqual(re.Tracks, p.Tracks) {
+		t.Errorf("tracks changed:\n got  %+v\n want %+v", re.Tracks, p.Tracks)
+	}
+}

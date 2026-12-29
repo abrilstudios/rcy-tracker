@@ -11,9 +11,13 @@ import (
 const entryKeys = "123456789abcdefg" // '1'-'9' -> idx 0-8, 'a'-'g' -> 9-15
 
 // pattern is one named cell sequence in a track's bank.
+// vels and lens run parallel to cells: MIDI velocity and note length in steps for
+// the hit on that step, 0 meaning the track default.
 type pattern struct {
 	name  string
 	cells []int
+	vels  []int
+	lens  []int
 }
 
 // Track is one runtime voice: its own channel, base note, glyph labels, and a
@@ -29,6 +33,8 @@ type Track struct {
 	active   int
 	pending  int
 	muted    bool
+	velocity int     // default velocity of a hit
+	gate     float64 // default note length in steps; 0 = no note-off
 }
 
 func (t *Track) glyphFor(idx int) string {
@@ -69,6 +75,10 @@ type Sequencer struct {
 	playing atomic.Bool
 	curStep atomic.Int64
 	stopCh  chan struct{}
+
+	// send delivers one 3-byte message at host-time ts (0 = now). It is send3 to
+	// dest except in tests, which record what would be sent.
+	send func(ts uint64, a, b, c byte)
 }
 
 func NewSequencer(dest destination, p *Preset, path string) *Sequencer {
@@ -82,15 +92,31 @@ func NewSequencer(dest destination, p *Preset, path string) *Sequencer {
 			if name == "" {
 				name = "main"
 			}
-			pats = append(pats, pattern{name: name, cells: barsToCells(ps.Bars, sp.Pieces)})
+			cells := barsToCells(ps.Bars, sp.Pieces)
+			pats = append(pats, pattern{
+				name: name, cells: cells,
+				vels: rowsToVels(ps.Vel, len(cells)), lens: rowsToLens(ps.Len, len(cells)),
+			})
 		}
 		name := sp.Name
 		if name == "" {
 			name = "track"
 		}
+		vel := sp.Velocity
+		if vel <= 0 {
+			vel = defaultVelocity
+		}
+		if vel > 127 {
+			vel = 127
+		}
+		gate := sp.Gate
+		if gate <= 0 {
+			gate = defaultGateSteps
+		}
 		tracks = append(tracks, &Track{
 			name: name, channel: sp.Channel, baseNote: sp.BaseNote,
 			labels: labels, pieces: sp.Pieces, patterns: pats,
+			velocity: vel, gate: gate,
 		})
 	}
 
@@ -104,6 +130,7 @@ func NewSequencer(dest destination, p *Preset, path string) *Sequencer {
 		multi:  len(p.Tracks) > 0,
 		tracks: tracks, scenes: scenes, bpm: p.BPM, stepsPerBar: p.StepsPerBar,
 	}
+	s.send = func(ts uint64, a, b, c byte) { send3(s.dest, ts, a, b, c) }
 	if len(scenes) > 0 {
 		s.applyScene(0)
 	}
@@ -194,6 +221,8 @@ func (s *Sequencer) NewPattern(track int) string {
 	clone := pattern{
 		name:  fmt.Sprintf("p%d", len(t.patterns)+1),
 		cells: append([]int(nil), src.cells...),
+		vels:  append([]int(nil), src.vels...),
+		lens:  append([]int(nil), src.lens...),
 	}
 	t.patterns = append(t.patterns, clone)
 	t.pending = len(t.patterns) - 1
@@ -316,12 +345,31 @@ func (s *Sequencer) Stop() {
 	s.allNotesOff()
 }
 
-const velocity = 100
+// defaultVelocity is the velocity of a hit when neither the step nor the track
+// sets one. Default: 100, the fixed value used before velocity was settable, so
+// existing presets play as they did.
+const defaultVelocity = 100
+
+// defaultGateSteps is a track's note length in steps when the preset sets none.
+// Default: 0, meaning no note-off is sent, which is what the tracker did before
+// note length existed. Samplers in one-shot mode ignore note-off; a preset for a
+// gated program sets `gate` or `len`.
+const defaultGateSteps = 0.0
+
+// noteOffLeadSec pulls every note-off this much ahead of its nominal time.
+// Invariant it protects: a note-off that ends on a step must not land after a
+// note-on for the same key on that step, or it would cut the new note. The two
+// timestamps are computed along different float paths and can differ by one host
+// tick (about 42 ns on Apple silicon); 1 microsecond is well above that and far
+// below anything audible.
+const noteOffLeadSec = 1e-6
 
 // emitStep latches pending swaps at the bar boundary, then sends the notes for
-// the given global step counter at host-time `fire`. Shared by the internal
-// clock and the DAW-sync loop.
-func (s *Sequencer) emitStep(counter int64, fire uint64) {
+// the given global step counter at host-time `fire`. stepTicks is the duration
+// of one step in host ticks; a hit with a note length gets its note-off stamped
+// at fire + length*stepTicks, on the same clock as the note-on. Shared by the
+// internal clock and the DAW-sync loop.
+func (s *Sequencer) emitStep(counter int64, fire uint64, stepTicks float64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stepsPerBar > 0 && counter%int64(s.stepsPerBar) == 0 {
@@ -331,7 +379,8 @@ func (s *Sequencer) emitStep(counter int64, fire uint64) {
 	}
 	maxLen := 0
 	for _, t := range s.tracks {
-		c := t.cells()
+		p := &t.patterns[t.active]
+		c := p.cells
 		n := len(c)
 		if n > maxLen {
 			maxLen = n
@@ -339,11 +388,26 @@ func (s *Sequencer) emitStep(counter int64, fire uint64) {
 		if n == 0 || t.muted {
 			continue
 		}
-		idx := c[int(counter%int64(n))]
+		step := int(counter % int64(n))
+		idx := c[step]
 		if idx >= 0 {
 			note := t.baseNote + idx
 			if note >= 0 && note <= 127 {
-				send3(s.dest, fire, 0x90|byte(t.channel&0x0F), byte(note), velocity)
+				vel := t.velocity
+				if step < len(p.vels) && p.vels[step] > 0 {
+					vel = p.vels[step]
+				}
+				length := t.gate
+				if step < len(p.lens) && p.lens[step] > 0 {
+					length = float64(p.lens[step])
+				}
+				ch := byte(t.channel & 0x0F)
+				s.send(fire, 0x90|ch, byte(note), byte(vel))
+				if length > 0 && stepTicks > 0 {
+					// Sent now with a future timestamp; see noteOffLeadSec.
+					lead := uint64(noteOffLeadSec * float64(ticksPerSec()))
+					s.send(fire+uint64(length*stepTicks)-lead, 0x80|ch, byte(note), 0)
+				}
 			}
 		}
 	}
@@ -368,7 +432,7 @@ func (s *Sequencer) run(stop chan struct{}) {
 			s.mu.Lock()
 			stepTicks := 240.0 / (s.bpm * float64(s.stepsPerBar)) * tps
 			s.mu.Unlock()
-			s.emitStep(counter, uint64(nextFire))
+			s.emitStep(counter, uint64(nextFire), stepTicks)
 			counter++
 			nextFire += stepTicks
 		}
@@ -408,10 +472,18 @@ func (s *Sequencer) RunSync(events <-chan clockEvent) {
 	tps := s.ticksPerStep()
 	var tickCount int64
 	expectFirst := false
+	// Step duration for note lengths. The DAW owns tempo here, so it is taken
+	// from the interval between the last two steps; until two steps have been
+	// seen, from the preset's bpm.
+	var lastFire uint64
+	s.mu.Lock()
+	stepTicks := 240.0 / (s.bpm * float64(s.stepsPerBar)) * float64(ticksPerSec())
+	s.mu.Unlock()
 	for ev := range events {
 		switch ev.status {
 		case 0xFA: // start: reset to top, next clock is tick 0
 			expectFirst = true
+			lastFire = 0
 			s.playing.Store(true)
 		case 0xFB: // continue
 			s.playing.Store(true)
@@ -433,7 +505,11 @@ func (s *Sequencer) RunSync(events <-chan clockEvent) {
 				if fire == 0 {
 					fire = nowTicks()
 				}
-				s.emitStep(tickCount/tps, fire)
+				if lastFire != 0 && fire > lastFire {
+					stepTicks = float64(fire - lastFire)
+				}
+				lastFire = fire
+				s.emitStep(tickCount/tps, fire, stepTicks)
 			}
 		case 0xF2: // song position pointer: position in MIDI beats (16th notes)
 			beats := int64(ev.d1) | int64(ev.d2)<<7
@@ -459,13 +535,23 @@ func (s *Sequencer) Save() (string, error) {
 		}
 		pats := make([]PatternSpec, len(t.patterns))
 		for pi, p := range t.patterns {
-			pats[pi] = PatternSpec{Name: p.name, Bars: cellsToBars(p.cells, spb, t, pieces)}
+			pats[pi] = PatternSpec{
+				Name: p.name, Bars: cellsToBars(p.cells, spb, t, pieces),
+				Vel: velsToRows(p.vels, spb), Len: lensToRows(p.lens, spb),
+			}
 		}
 		spec := TrackSpec{Name: t.name, Channel: t.channel, BaseNote: t.baseNote, Pieces: pieces}
+		if t.velocity != defaultVelocity {
+			spec.Velocity = t.velocity
+		}
+		if t.gate != defaultGateSteps {
+			spec.Gate = t.gate
+		}
 		if len(pats) > 1 {
 			spec.Patterns = pats
 		} else {
 			spec.Bars = pats[0].Bars // legacy form for single-pattern tracks
+			spec.Vel, spec.Len = pats[0].Vel, pats[0].Len
 		}
 		specs[ti] = spec
 	}
@@ -481,6 +567,8 @@ func (s *Sequencer) Save() (string, error) {
 		out.BaseNote = specs[0].BaseNote
 		out.Pieces = specs[0].Pieces
 		out.Bars = specs[0].Bars
+		out.Vel, out.Len = specs[0].Vel, specs[0].Len
+		out.Velocity, out.Gate = specs[0].Velocity, specs[0].Gate
 		out.Tracks = nil
 	}
 	path := s.presetPath

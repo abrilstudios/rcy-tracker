@@ -8,9 +8,16 @@ import (
 )
 
 // PatternSpec is one named pattern in a track's bank (a set of bar glyph-strings).
+//
+// Vel and Len are optional rows with the same shape as Bars, one character per
+// step. Vel: '1'-'9' sets that hit's velocity level, '.' keeps the track default.
+// Len: note length in whole steps, '1'-'9' then 'a'-'z' (10-35), '.' keeps the
+// track default.
 type PatternSpec struct {
 	Name string   `json:"name"`
 	Bars []string `json:"bars"`
+	Vel  []string `json:"vel,omitempty"`
+	Len  []string `json:"len,omitempty"`
 }
 
 // TrackSpec is one track: its own channel, base note, glyph->index map, and a
@@ -23,6 +30,14 @@ type TrackSpec struct {
 	Pieces   map[string]int `json:"pieces"`
 	Patterns []PatternSpec  `json:"patterns,omitempty"`
 	Bars     []string       `json:"bars,omitempty"` // legacy single-pattern
+	Vel      []string       `json:"vel,omitempty"`  // with Bars
+	Len      []string       `json:"len,omitempty"`  // with Bars
+
+	// Velocity is the default velocity of this track's hits (0 = defaultVelocity).
+	Velocity int `json:"velocity,omitempty"`
+	// Gate is the default note length in steps, fractions allowed. 0 = send no
+	// note-off (defaultGateSteps).
+	Gate float64 `json:"gate,omitempty"`
 }
 
 // SceneSpec is a snapshot of which pattern each track plays (by index).
@@ -37,7 +52,7 @@ func (t *TrackSpec) patternSpecs() []PatternSpec {
 	if len(t.Patterns) > 0 {
 		return t.Patterns
 	}
-	return []PatternSpec{{Name: "main", Bars: t.Bars}}
+	return []PatternSpec{{Name: "main", Bars: t.Bars, Vel: t.Vel, Len: t.Len}}
 }
 
 // Preset mirrors the JSON format read/written by the tracker. Supports the
@@ -56,6 +71,10 @@ type Preset struct {
 	BaseNote int            `json:"base_note,omitempty"`
 	Pieces   map[string]int `json:"pieces,omitempty"`
 	Bars     []string       `json:"bars,omitempty"`
+	Vel      []string       `json:"vel,omitempty"`
+	Len      []string       `json:"len,omitempty"`
+	Velocity int            `json:"velocity,omitempty"`
+	Gate     float64        `json:"gate,omitempty"`
 }
 
 // trackSpecs returns the normalized track list (wrapping a legacy single-track
@@ -70,7 +89,118 @@ func (p *Preset) trackSpecs() []TrackSpec {
 		BaseNote: p.BaseNote,
 		Pieces:   p.Pieces,
 		Bars:     p.Bars,
+		Vel:      p.Vel,
+		Len:      p.Len,
+		Velocity: p.Velocity,
+		Gate:     p.Gate,
 	}}
+}
+
+// Velocity levels. A vel row holds one digit per step; level d plays at MIDI
+// velocity velPerLevel*d + velBase, so '1' is 15 and '9' is 127.
+// Default, not tuned: nine evenly spaced levels that end on full scale.
+const (
+	velPerLevel = 14
+	velBase     = 1
+)
+
+// rowsToVels flattens vel rows into one MIDI velocity per step (0 = track
+// default), padded or cut to n steps.
+func rowsToVels(rows []string, n int) []int {
+	out := make([]int, n)
+	i := 0
+	for _, row := range rows {
+		for _, r := range row {
+			if i >= n {
+				return out
+			}
+			if r >= '1' && r <= '9' {
+				out[i] = velPerLevel*int(r-'0') + velBase
+			}
+			i++
+		}
+	}
+	return out
+}
+
+// rowsToLens flattens len rows into one note length in steps per step (0 = track
+// default), padded or cut to n steps.
+func rowsToLens(rows []string, n int) []int {
+	out := make([]int, n)
+	i := 0
+	for _, row := range rows {
+		for _, r := range row {
+			if i >= n {
+				return out
+			}
+			switch {
+			case r >= '1' && r <= '9':
+				out[i] = int(r - '0')
+			case r >= 'a' && r <= 'z':
+				out[i] = int(r-'a') + 10
+			}
+			i++
+		}
+	}
+	return out
+}
+
+// velsToRows and lensToRows are the inverses, for save. They return nil when no
+// step departs from the track default, so presets that do not use the feature
+// are written as before.
+func velsToRows(vels []int, spb int) []string {
+	return valuesToRows(vels, spb, func(v int) byte {
+		d := (v - velBase + velPerLevel/2) / velPerLevel
+		if d < 1 {
+			d = 1
+		}
+		if d > 9 {
+			d = 9
+		}
+		return byte('0' + d)
+	})
+}
+
+func lensToRows(lens []int, spb int) []string {
+	return valuesToRows(lens, spb, func(v int) byte {
+		if v > 35 {
+			v = 35
+		}
+		if v < 10 {
+			return byte('0' + v)
+		}
+		return byte('a' + v - 10)
+	})
+}
+
+func valuesToRows(vals []int, spb int, glyph func(int) byte) []string {
+	used := false
+	for _, v := range vals {
+		if v > 0 {
+			used = true
+			break
+		}
+	}
+	if !used {
+		return nil
+	}
+	var rows []string
+	var b []byte
+	for i, v := range vals {
+		if i > 0 && i%spb == 0 {
+			rows = append(rows, string(b))
+			b = b[:0]
+		}
+		if v > 0 {
+			b = append(b, glyph(v))
+		} else {
+			b = append(b, '.')
+		}
+	}
+	if len(b) > 0 {
+		rows = append(rows, string(b))
+	}
+	return rows
 }
 
 // barsToCells flattens bar glyph-strings into one index per step (-1 empty).

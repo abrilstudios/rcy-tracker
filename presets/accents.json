@@ -1,0 +1,19 @@
+{
+  "name": "accents - velocity and note length",
+  "bpm": 165,
+  "steps_per_bar": 16,
+  "notes": "Shows vel and len. Track velocity 90 and gate 0.5 are the defaults for hits with a '.' in those rows; a digit in vel accents or ghosts one hit, a digit in len holds it for that many steps.",
+  "tracks": [
+    {
+      "name": "break",
+      "channel": 0,
+      "base_note": 60,
+      "velocity": 90,
+      "gate": 0.5,
+      "pieces": {"k": 0, "s": 2, "g": 4, "h": 5},
+      "bars": ["k.h.s.gk.kh.s.g.", "k.h.s.gk.kh.s.ss"],
+      "vel":  ["9...9.3..7..9.2.", "9...9.3..7..9.59"],
+      "len":  ["2...2.......2...", "2...2.......2..."]
+    }
+  ]
+}

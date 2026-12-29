@@ -53,6 +53,34 @@ plays. Each cell is `base_note + index`, sent on the track's MIDI channel.
 See `presets/example.json`. Curated content (classic jungle splits) lives in the
 rcy repo, not here — this repo is the engine.
 
+### Velocity and note length
+All four fields are optional. A preset without them plays as it always did:
+every hit at velocity 100 and no note-off.
+
+- `vel`, beside `bars` and the same shape: one character per step. `1` to `9`
+  set that hit's velocity (level d is MIDI velocity 14*d + 1, so 15 to 127);
+  `.` keeps the track's `velocity`.
+- `len`, beside `bars` and the same shape: note length in whole steps, `1` to
+  `9` then `a` to `z` for 10 to 35; `.` keeps the track's `gate`.
+- `velocity` on a track: default velocity of its hits (100 if absent).
+- `gate` on a track: default note length in steps, fractions allowed (`0.5` is
+  half a step). Absent or 0 means no note-off is sent.
+
+```json
+{ "name": "break", "channel": 0, "base_note": 60, "velocity": 90, "gate": 0.5,
+  "pieces": {"k": 0, "s": 2},
+  "bars": ["k...s...k.k.s..."],
+  "vel":  ["9...9.....3.9..."],
+  "len":  ["2...2.......2..."] }
+```
+
+Note-offs carry a CoreMIDI timestamp of note-on time plus length times the step
+duration, so they sit on the same clock as note-ons. A note-off that ends on a
+step is stamped 1 microsecond early so it cannot cut a new note on the same key.
+With `--sync` the step duration comes from the interval between the last two
+steps. Velocity and length are set in the JSON; the terminal UI keeps them on
+save but has no keys to edit them. See `presets/accents.json`.
+
 ## Relationship to rcy
 rcy-tracker is the sequencer engine. The `rcy` repo holds the breakbeat slicer,
 hardware-sampler control, and the curated preset content it loads via
