@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -16,12 +17,16 @@ func main() {
 	preset := flag.String("preset", "", "pattern preset (name in presets/tracker, or path to .json)")
 	port := flag.String("port", "", "MIDI output port substring (default: auto-detect Volt)")
 	bpmOverride := flag.Float64("bpm", 0, "tempo override")
+	handoffMs := flag.Float64("handoff-ms", handoffLeadSec*1000, "how long before its time a note is given to CoreMIDI; a note due within this of a stop still sounds")
 	spbOverride := flag.Int("steps-per-bar", 0, "grid resolution override")
 	listPorts := flag.Bool("list-ports", false, "list MIDI destinations and exit")
 	listPre := flag.Bool("list-presets", false, "list pattern presets and exit")
 	sync := flag.Bool("sync", false, "slave to a DAW: receive MIDI Beat Clock on a virtual port 'rcy tracker'")
 	presetDirFlag := flag.String("preset-dir", "", "directory bare preset names resolve in (default: ./presets)")
 	flag.Parse()
+	if *handoffMs > 0 {
+		handoffLeadSec = *handoffMs / 1000
+	}
 
 	if *presetDirFlag != "" {
 		presetDir = *presetDirFlag
@@ -256,7 +261,7 @@ func render(seq *Sequencer, p *Preset, portName string, curTrack, curStep int, m
 	}
 	var sb strings.Builder
 	sb.WriteString("\033[2J\033[H")
-	line := fmt.Sprintf(" rcy tracker (go)  %s  %.0f BPM  %dx%d-grid", status, seq.BPM(), bars, spb)
+	line := fmt.Sprintf(" rcy tracker (go)  %s  %s BPM  %dx%d-grid", status, strconv.FormatFloat(seq.BPM(), 'f', -1, 64), bars, spb)
 	if scn.Count > 0 {
 		line += fmt.Sprintf("  scene %s(%d/%d)", scn.Name, scn.Idx+1, scn.Count)
 	}

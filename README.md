@@ -46,6 +46,23 @@ MIDI clock to it (Logic: File ▸ Project Settings ▸ Synchronization ▸ MIDI 
 Destination = rcy tracker, tick Clock). The DAW then drives transport + tempo.
 Set the DAW tempo to match the tempo your samples were cut at.
 
+With `--sync`, bars are 4/4: 96 clocks. Step k sits k*96/steps_per_bar clocks
+after Start. Grids that divide 96 (8, 12, 16, 24, 32, 48, 96) fire on the
+clock's own timestamp. Other grids (20, for example) keep the right bar length:
+a step between two clocks fires that fraction of a clock after the earlier one,
+using the recent clock interval, so its timing is an estimate. Stop, Continue
+and Song Position drop the tempo history, so a pause is never measured as a
+long step.
+
+## Stopping
+Events wait in the tracker's own queue and are given to CoreMIDI 10 ms before
+their time (`--handoff-ms`). Stop drops what is still queued, sends a note-off
+for every key that is sounding and then all-notes-off on each channel in use.
+A note due within the handoff time of the stop has already left and cannot be
+recalled; it is followed at once by its note-off. CoreMIDI offers no way to
+take back one client's events without cancelling every client's events for
+that port.
+
 ## Preset format
 A track is a bank of named patterns; a scene snapshots which pattern each track
 plays. Each cell is `base_note + index`, sent on the track's MIDI channel.
@@ -74,11 +91,16 @@ every hit at velocity 100 and no note-off.
   "len":  ["2...2.......2..."] }
 ```
 
-Note-offs carry a CoreMIDI timestamp of note-on time plus length times the step
-duration, so they sit on the same clock as note-ons. A note-off that ends on a
-step is stamped 1 microsecond early so it cannot cut a new note on the same key.
-With `--sync` the step duration comes from the interval between the last two
-steps. Velocity and length are set in the JSON; the terminal UI keeps them on
+Where the note-off lands depends on the length:
+
+- A whole number of steps (any `len`, or a whole `gate`): the note ends when
+  that later step arrives, stamped 1 microsecond before the step. It cannot cut
+  a new note on the same key, whatever the tempo did in between.
+- A fraction (`gate` of 0.5, 1.5 and so on): the end is predicted at the
+  note-on as length times the current step duration. If the tempo speeds up
+  during the note, a predicted end can fall after the next note-on.
+
+Velocity and length are set in the JSON; the terminal UI keeps them on
 save but has no keys to edit them. See `presets/accents.json`.
 
 ## Relationship to rcy
