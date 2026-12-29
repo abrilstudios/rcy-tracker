@@ -292,6 +292,9 @@ type TrackInfo struct {
 	BaseNote    int
 	Channel     int
 	Cells       []int
+	Vels        []int     // velocity each step's hit plays at
+	Lens        []float64 // length in steps each step's hit plays for; 0 = no note-off
+	Bends       []bool    // a pitch wheel value is sent on the step
 	Labels      map[int]string
 	Muted       bool
 	PatternName string
@@ -305,10 +308,27 @@ func (s *Sequencer) Snapshot() []TrackInfo {
 	defer s.mu.Unlock()
 	out := make([]TrackInfo, len(s.tracks))
 	for i, t := range s.tracks {
-		c := append([]int(nil), t.cells()...)
+		p := &t.patterns[t.active]
+		c := append([]int(nil), p.cells...)
+		vels := make([]int, len(c))
+		lens := make([]float64, len(c))
+		bends := make([]bool, len(c))
+		for st := range c {
+			vels[st], lens[st] = t.velocity, t.gate
+			if st < len(p.vels) && p.vels[st] > 0 {
+				vels[st] = p.vels[st]
+			}
+			if st < len(p.lens) && p.lens[st] > 0 {
+				lens[st] = float64(p.lens[st])
+			}
+			if v, ok := p.lenAt[st]; ok {
+				lens[st] = v
+			}
+			_, bends[st] = p.bendAt[st]
+		}
 		out[i] = TrackInfo{
 			Name: t.name, BaseNote: t.baseNote, Channel: t.channel,
-			Cells: c, Labels: t.labels, Muted: t.muted,
+			Cells: c, Vels: vels, Lens: lens, Bends: bends, Labels: t.labels, Muted: t.muted,
 			PatternName: t.patterns[t.active].name, PatternIdx: t.active,
 			NumPatterns: len(t.patterns), Pending: t.pending != t.active,
 		}

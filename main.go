@@ -108,6 +108,13 @@ func runTUI(seq *Sequencer, p *Preset, portName string, sync bool) {
 
 	curTrack, curStep := 0, 0
 	message := ""
+	spb := p.StepsPerBar
+	if spb < 1 {
+		spb = 1
+	}
+	rowsPerBar := defaultRowsPerBar(spb)
+	termRows, termCols := termSize()
+	frame := 0
 	fmt.Print("\033[?25l")
 	ticker := time.NewTicker(33 * time.Millisecond)
 	defer ticker.Stop()
@@ -135,9 +142,13 @@ func runTUI(seq *Sequencer, p *Preset, portName string, sync bool) {
 					seq.Start()
 				}
 			case k == keyUp || k == 'k':
-				curStep = (curStep - 1 + nSteps) % nSteps
+				curStep = (curStep - spb/rowsPerBar + nSteps) % nSteps
 			case k == keyDown || k == 'j':
-				curStep = (curStep + 1) % nSteps
+				curStep = (curStep + spb/rowsPerBar) % nSteps
+			case k == 'z':
+				rowsPerBar = nextZoom(spb, rowsPerBar)
+				curStep -= curStep % (spb / rowsPerBar) // keep the cursor on a row
+				message = fmt.Sprintf("%d rows per bar", rowsPerBar)
 			case k == keyLeft || k == 'h':
 				curTrack = (curTrack - 1 + nTracks) % nTracks
 			case k == keyRight || k == 'l' || k == '\t':
@@ -155,7 +166,7 @@ func runTUI(seq *Sequencer, p *Preset, portName string, sync bool) {
 				message = "new pattern " + name
 			case k == ' ':
 				seq.SetCell(curTrack, curStep, -1)
-				curStep = (curStep + 1) % nSteps
+				curStep = (curStep + spb/rowsPerBar) % nSteps
 			case k == 'm':
 				seq.ToggleMute(curTrack)
 			case k == '+' || k == '=':
@@ -170,10 +181,14 @@ func runTUI(seq *Sequencer, p *Preset, portName string, sync bool) {
 				}
 			case k >= 0 && k < 256 && strings.IndexByte(entryKeys, byte(k)) >= 0:
 				seq.SetCell(curTrack, curStep, strings.IndexByte(entryKeys, byte(k)))
-				curStep = (curStep + 1) % nSteps
+				curStep = (curStep + spb/rowsPerBar) % nSteps
 			}
 		case <-ticker.C:
-			render(seq, p, portName, curTrack, curStep, message, sync)
+			if frame%30 == 0 { // about once a second: follow a resized terminal
+				termRows, termCols = termSize()
+			}
+			frame++
+			render(seq, p, portName, curTrack, curStep, message, sync, rowsPerBar, termRows, termCols)
 		}
 	}
 }
@@ -223,18 +238,6 @@ func readKeys(keys chan<- int) {
 	}
 }
 
-func cellText(t TrackInfo, step int) string {
-	if step >= len(t.Cells) || t.Cells[step] < 0 {
-		return pad(" .   ---", colW)
-	}
-	idx := t.Cells[step]
-	g := t.Labels[idx]
-	if g == "" {
-		g = "?"
-	}
-	return pad(fmt.Sprintf(" %-2s  %-4s", g, noteName(t.BaseNote+idx)), colW)
-}
-
 // pad/truncate a plain string to exactly w columns.
 func pad(s string, w int) string {
 	if len(s) > w {
@@ -243,22 +246,39 @@ func pad(s string, w int) string {
 	return s + strings.Repeat(" ", w-len(s))
 }
 
-func render(seq *Sequencer, p *Preset, portName string, curTrack, curStep int, message string, sync bool) {
+func render(seq *Sequencer, p *Preset, portName string, curTrack, curStep int, message string, sync bool, rowsPerBar, termRows, termCols int) {
 	tracks := seq.Snapshot()
 	scn := seq.SceneInfo()
 	spb := p.StepsPerBar
 	if spb < 1 {
 		spb = 1
 	}
+	if rowsPerBar < 1 || spb%rowsPerBar != 0 {
+		rowsPerBar = spb
+	}
+	g := spb / rowsPerBar // steps one row stands for
 	nSteps := seq.NumSteps()
-	bars := nSteps / spb
+	bars := (nSteps + spb - 1) / spb
+	totalRows := (nSteps + g - 1) / g
+	playing := seq.Playing()
+	cur := seq.Step()
 	status := "STOP"
-	if seq.Playing() {
+	if playing {
 		status = "PLAY"
 	}
 	if sync {
 		status = "SYNC:" + status // DAW-driven; PLAY/STOP reflects host transport
 	}
+
+	// The window follows the playhead while playing and the cursor when stopped.
+	focusRow := curStep / g
+	if playing {
+		focusRow = cur / g
+	}
+	firstRow, nRows := rowWindow(focusRow, totalRows, rowsPerBar, termRows-chromeRows)
+	firstTrack, nTracks := trackWindow(curTrack, len(tracks), termCols)
+	shown := tracks[firstTrack : firstTrack+nTracks]
+
 	var sb strings.Builder
 	sb.WriteString("\033[2J\033[H")
 	line := fmt.Sprintf(" rcy tracker (go)  %s  %s BPM  %dx%d-grid", status, strconv.FormatFloat(seq.BPM(), 'f', -1, 64), bars, spb)
@@ -266,22 +286,35 @@ func render(seq *Sequencer, p *Preset, portName string, curTrack, curStep int, m
 		line += fmt.Sprintf("  scene %s(%d/%d)", scn.Name, scn.Idx+1, scn.Count)
 	}
 	line += "  -> " + portName
-	fmt.Fprintf(&sb, "%s\r\n", line)
+	fmt.Fprintf(&sb, "%s\r\n", clip(line, termCols))
 	hdr := p.Name
-	if message != "" {
-		hdr += "   [" + message + "]"
+	if g > 1 {
+		hdr += fmt.Sprintf("   %d rows/bar", rowsPerBar)
 	}
-	fmt.Fprintf(&sb, " %s\r\n", hdr)
+	if nRows < totalRows {
+		if b0, b1 := firstRow/rowsPerBar+1, (firstRow+nRows-1)/rowsPerBar+1; b0 == b1 {
+			hdr += fmt.Sprintf("   bar %d of %d", b0, bars)
+		} else {
+			hdr += fmt.Sprintf("   bars %d-%d of %d", b0, b1, bars)
+		}
+	}
+	if nTracks < len(tracks) {
+		hdr += fmt.Sprintf("   tracks %d-%d of %d", firstTrack+1, firstTrack+nTracks, len(tracks))
+	}
+	if message != "" {
+		hdr = "[" + message + "]  " + hdr
+	}
+	fmt.Fprintf(&sb, "%s\r\n", clip(" "+hdr, termCols))
 
 	// track name + channel/mute row
 	sb.WriteString("  st  ")
-	for ti, t := range tracks {
+	for i, t := range shown {
 		tag := fmt.Sprintf("ch%d", t.Channel+1)
 		if t.Muted {
 			tag = "MUTE"
 		}
 		col := pad(fmt.Sprintf("%s(%s)", t.Name, tag), colW)
-		if ti == curTrack {
+		if firstTrack+i == curTrack {
 			col = "\033[1m" + col + "\033[0m"
 		} else if t.Muted {
 			col = "\033[2m" + col + "\033[0m"
@@ -292,51 +325,59 @@ func render(seq *Sequencer, p *Preset, portName string, curTrack, curStep int, m
 
 	// pattern name + index row (with * when a swap is pending)
 	sb.WriteString("      ")
-	for ti, t := range tracks {
+	for i, t := range shown {
 		star := ""
 		if t.Pending {
 			star = "*"
 		}
 		col := pad(fmt.Sprintf(" %s %d/%d%s", t.PatternName, t.PatternIdx+1, t.NumPatterns, star), colW)
-		if ti == curTrack {
+		if firstTrack+i == curTrack {
 			col = "\033[1m" + col + "\033[0m"
 		}
 		sb.WriteString("|" + col)
 	}
 	sb.WriteString("\r\n")
 
-	cur := seq.Step()
-	for st := 0; st < nSteps; st++ {
+	held := make([][]bool, len(shown))
+	for i, t := range shown {
+		held[i] = heldSteps(t)
+	}
+	for row := firstRow; row < firstRow+nRows; row++ {
+		st := row * g
 		marker := " "
-		if seq.Playing() && cur == st {
+		if playing && cur/g == row {
 			marker = ">"
 		}
 		grid := " "
-		cib := st % spb
+		rib := row % rowsPerBar
 		switch {
-		case cib == 0:
+		case rib == 0:
 			grid = "|"
-		case spb >= 4 && cib%(spb/4) == 0:
+		case rowsPerBar >= 4 && rowsPerBar%4 == 0 && rib%(rowsPerBar/4) == 0:
 			grid = ":"
 		}
-		fmt.Fprintf(&sb, "%s%s%d.%02d", marker, grid, st/spb+1, cib+1)
-		for ti, t := range tracks {
-			cell := cellText(t, st)
-			if ti == curTrack && st == curStep {
+		fmt.Fprintf(&sb, "%s%s%d.%02d", marker, grid, st/spb+1, st%spb+1)
+		for i, t := range shown {
+			sum := summariseRow(t, held[i], st, g)
+			cell := rowText(t, sum)
+			switch {
+			case firstTrack+i == curTrack && curStep/g == row:
 				cell = "\033[7m" + cell + "\033[0m"
-			} else if t.Muted {
+			case t.Muted || sum.tail || (sum.hits > 0 && sum.vel <= ghostVelocity):
 				cell = "\033[2m" + cell + "\033[0m"
+			case sum.hits > 0 && sum.vel >= accentVelocity:
+				cell = "\033[1m" + cell + "\033[0m"
 			}
 			sb.WriteString("|" + cell)
 		}
 		sb.WriteString("\r\n")
 	}
-	sb.WriteString("\r\n 1-9/a-g place  space clear  arrows/jk-hl move  [ ] pattern  n new(clone)  { } scene  m mute\r\n")
+	help1 := " 1-9 a-g place  space clear  arrows move  z zoom  [ ] pattern  { } scene  m mute"
+	help2 := " enter play/stop  +/- tempo  n new pattern  s save  q quit"
 	if sync {
-		sb.WriteString(" SYNC: DAW drives transport (route Logic clock -> 'rcy tracker')   s save  q quit\r\n")
-	} else {
-		sb.WriteString(" enter play/stop  +/- tempo  s save  q quit\r\n")
+		help2 = " SYNC: the DAW drives transport (clock -> 'rcy tracker')  n new  s save  q quit"
 	}
+	fmt.Fprintf(&sb, "\r\n%s\r\n%s\r\n", clip(help1, termCols), clip(help2, termCols))
 	os.Stdout.WriteString(sb.String())
 }
 
