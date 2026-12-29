@@ -29,9 +29,37 @@ By default `--preset <name>` resolves in `./presets`. Point it at another set
 
 Full `.json` paths always work regardless of `--preset-dir`.
 
+## Grid: write presets at 96 steps per bar
+Written presets use `"steps_per_bar": 96`. Six steps are a sixteenth note.
+
+- A bar is 96 MIDI clocks, so with `--sync` every step fires on a clock's own
+  timestamp and none is placed by estimate.
+- Every note length is a whole number of steps, so every release is sent on
+  its end step and none is predicted.
+- 96 divides by 16, 24 and 32: straight sixteenths, triplets and thirty-second
+  rolls sit on one grid, and wheel values can be placed finely.
+
+A `len` character reaches 35 steps, about a third of a bar at 96; longer holds
+use `len_at`. A preset with no `steps_per_bar` still loads at 16, and coarser
+grids keep working. See `presets/ninety-six.json`.
+
+## The view
+The terminal view is for watching the tracker run; patterns are written as
+JSON. One row can stand for several steps, so a fine grid fits on a screen:
+
+- It opens at 16 rows per bar when the grid is a multiple of 16. `z` steps
+  through the other zooms, down to one row per step.
+- ` k   C3` is a hit on the row's first step. ` k+3 C3` is a hit three steps
+  into the row. ` sx3 D3` is three hits in the row, a roll.
+- ` |` under a hit is the note still being held. `~` marks a pitch wheel value.
+- Accents (velocity 113 and up) are bold; ghost notes (57 and down) are dim.
+- Only the bars and tracks that fit the terminal are drawn. The window follows
+  the playhead while playing and the cursor when stopped; the second line says
+  which bars and tracks are showing.
+
 ## Controls
 - `1-9` / `a-g` — place a piece on the cursor step; `space` — clear
-- arrows or `j/k` (step) and `h/l` (track) — move the cursor
+- arrows or `j/k` (row) and `h/l` (track) — move the cursor; `z` — zoom
 - `[` `]` — cycle the cursor track's pattern; `{` `}` — cycle scene (all tracks)
 - `n` — clone the active pattern into a new slot
 - `m` — mute the cursor track
