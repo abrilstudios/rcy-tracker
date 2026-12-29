@@ -3,6 +3,7 @@ package main
 import (
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -591,6 +592,158 @@ func TestSyncGridThatDoesNotDivideTheBar(t *testing.T) {
 		want := uint64(10_000_000 + k*4_800_000)
 		if d := int64(on) - int64(want); d < -1 || d > 1 {
 			t.Errorf("step %d at %d, want %d", k, on, want)
+		}
+	}
+}
+
+// #10: len_at gives one hit a fractional length, overriding len and gate.
+func TestLenAtFractional(t *testing.T) {
+	p := &Preset{Name: "f", BPM: 166, StepsPerBar: 16,
+		Tracks: []TrackSpec{{Name: "amen", Channel: 0, BaseNote: 60, Gate: 0.5,
+			Pieces: map[string]int{"a": 2, "b": 15, "c": 29},
+			Bars:   []string{"a...b...c......."},
+			Len:    []string{"........1......."},
+			LenAt:  map[string]float64{"1:5": 0.75, "1:9": 0.25},
+		}}}
+	if err := p.validate(); err != nil {
+		t.Fatal(err)
+	}
+	seq := NewSequencer(destination{}, p, "")
+	got := capture(seq)
+	const step = 1_200_000.0
+	for i := int64(0); i < 16; i++ {
+		seq.emitStep(i, uint64(float64(i)*step), step)
+	}
+	seq.drain()
+	lead := uint64(noteOffLeadSec * float64(ticksPerSec()))
+	ons, offs := onsOffs(*got)
+	wantOns := []uint64{0, 4_800_000, 9_600_000}
+	wantOffs := []uint64{600_000 - lead, 4_800_000 + 900_000 - lead, 9_600_000 + 300_000 - lead}
+	if !reflect.DeepEqual(ons, wantOns) || !reflect.DeepEqual(offs, wantOffs) {
+		t.Errorf("ons %v offs %v\nwant %v %v", ons, offs, wantOns, wantOffs)
+	}
+}
+
+// #11: len_at holds a note longer than a len character can, across a bar line.
+func TestLenAtLongHold(t *testing.T) {
+	bar := "b" + strings.Repeat(".", 95)
+	p := &Preset{Name: "h", BPM: 166, StepsPerBar: 96,
+		Tracks: []TrackSpec{{Name: "tail", Channel: 2, BaseNote: 60, Gate: 36,
+			Pieces: map[string]int{"b": 0},
+			Bars:   []string{bar, bar},
+			LenAt:  map[string]float64{"2:1": 120},
+		}}}
+	if err := p.validate(); err != nil {
+		t.Fatal(err)
+	}
+	seq := NewSequencer(destination{}, p, "")
+	got := capture(seq)
+	const step = 1000.0
+	lead := uint64(noteOffLeadSec * float64(ticksPerSec()))
+	for i := int64(0); i < 96*2+30; i++ {
+		seq.emitStep(i, 1_000_000+uint64(i)*1000, step)
+	}
+	seq.drain()
+	ons, offs := onsOffs(*got)
+	// Bar 1 holds 36 steps (gate). Bar 2 holds 120, so it is still sounding when
+	// the pattern comes round to bar 1 again at step 192, and ends at step 216.
+	wantOns := []uint64{1_000_000, 1_096_000, 1_192_000}
+	wantOffs := []uint64{1_036_000 - lead, 1_216_000 - lead}
+	if !reflect.DeepEqual(ons, wantOns) || !reflect.DeepEqual(offs, wantOffs) {
+		t.Errorf("ons %v offs %v\nwant %v %v", ons, offs, wantOns, wantOffs)
+	}
+}
+
+// #12: bend_at sends the wheel on occupied and empty steps, after the release
+// of a note ending on that step and before the step's note-on, and the wheel is
+// centred when the transport halts.
+func TestBendAt(t *testing.T) {
+	p := &Preset{Name: "b", BPM: 166, StepsPerBar: 16,
+		Tracks: []TrackSpec{{Name: "tail", Channel: 2, BaseNote: 60, Gate: 1,
+			Pieces: map[string]int{"a": 0, "f": 5},
+			Bars:   []string{"a.....f........."},
+			Len:    []string{"6.....4........."},
+			BendAt: map[string]int{"1:1": 0, "1:3": -2048, "1:7": 0, "1:9": 4096},
+		}}}
+	if err := p.validate(); err != nil {
+		t.Fatal(err)
+	}
+	seq := NewSequencer(destination{}, p, "")
+	got := capture(seq)
+	const step = 1_000_000
+	lead := uint64(noteOffLeadSec * float64(ticksPerSec()))
+	for i := int64(0); i < 9; i++ {
+		seq.emitStep(i, uint64(10*step+i*step), step)
+	}
+	seq.drain()
+	wheel := func(v int) (byte, byte) { w := v + 8192; return byte(w & 0x7F), byte(w >> 7) }
+	c0, c1 := wheel(0)
+	d0, d1 := wheel(-2048)
+	u0, u1 := wheel(4096)
+	want := []sentMsg{
+		{10 * step, 0xE2, c0, c1}, {10 * step, 0x92, 60, 100},
+		{12 * step, 0xE2, d0, d1}, // empty step
+		{16*step - lead, 0x82, 60, 0}, {16 * step, 0xE2, c0, c1}, {16 * step, 0x92, 65, 100},
+		{18 * step, 0xE2, u0, u1},
+	}
+	if !reflect.DeepEqual(*got, want) {
+		t.Fatalf("got %v\nwant %v", *got, want)
+	}
+	before := len(*got)
+	seq.halt(false)
+	rest := (*got)[before:]
+	var centred, released bool
+	for _, m := range rest {
+		if m.a == 0xE2 && m.b == c0 && m.c == c1 {
+			centred = true
+		}
+		if m.a == 0x82 && m.b == 65 {
+			released = true
+		}
+	}
+	if !centred || !released {
+		t.Errorf("halt should centre the wheel and release key 65, sent %v", rest)
+	}
+}
+
+// len_at and bend_at survive clone, save and reload; bad entries fail at load.
+func TestLenAtBendAtRoundTripAndValidation(t *testing.T) {
+	p := &Preset{Name: "r", BPM: 166, StepsPerBar: 16, BaseNote: 60, Gate: 0.5,
+		Pieces: map[string]int{"a": 0},
+		Bars:   []string{"a...a...a.......", "a..............."},
+		LenAt:  map[string]float64{"1:5": 0.667, "2:1": 48},
+		BendAt: map[string]int{"1:3": -2048, "2:16": 0},
+	}
+	tmp := filepath.Join(t.TempDir(), "at.json")
+	seq := NewSequencer(destination{}, p, tmp)
+	seq.NewPattern(0)
+	if _, err := seq.Save(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	re, err := loadPreset(tmp)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	pats := re.trackSpecs()[0].patternSpecs()
+	if len(pats) != 2 {
+		t.Fatalf("want 2 patterns, got %d", len(pats))
+	}
+	for i, ps := range pats {
+		if !reflect.DeepEqual(ps.LenAt, p.LenAt) || !reflect.DeepEqual(ps.BendAt, p.BendAt) {
+			t.Errorf("pattern %d: len_at %v bend_at %v", i, ps.LenAt, ps.BendAt)
+		}
+	}
+	bad := []Preset{
+		{StepsPerBar: 16, Pieces: map[string]int{"a": 0}, Bars: []string{"a..............."}, LenAt: map[string]float64{"5": 1}},
+		{StepsPerBar: 16, Pieces: map[string]int{"a": 0}, Bars: []string{"a..............."}, LenAt: map[string]float64{"1:17": 1}},
+		{StepsPerBar: 16, Pieces: map[string]int{"a": 0}, Bars: []string{"a..............."}, LenAt: map[string]float64{"2:1": 1}},
+		{StepsPerBar: 16, Pieces: map[string]int{"a": 0}, Bars: []string{"a..............."}, LenAt: map[string]float64{"1:1": 0}},
+		{StepsPerBar: 16, Pieces: map[string]int{"a": 0}, Bars: []string{"a..............."}, BendAt: map[string]int{"1:1": 9000}},
+		{StepsPerBar: 16, Pieces: map[string]int{"a": 0}, Bars: []string{"a..............."}, BendAt: map[string]int{"1:1x": 0}},
+	}
+	for i := range bad {
+		if err := bad[i].validate(); err == nil {
+			t.Errorf("bad preset %d was accepted", i)
 		}
 	}
 }
