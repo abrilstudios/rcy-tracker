@@ -236,7 +236,10 @@ type sentMsg struct {
 // capture replaces the sequencer's MIDI output with a recorder.
 func capture(seq *Sequencer) *[]sentMsg {
 	var out []sentMsg
+	seq.mu.Lock()
+	seq.manualDispatch = true
 	seq.send = func(ts uint64, a, b, c byte) { out = append(out, sentMsg{ts, a, b, c}) }
+	seq.mu.Unlock()
 	return &out
 }
 
@@ -252,6 +255,7 @@ func TestLegacyPresetSendsNoteOnOnly(t *testing.T) {
 	for i := int64(0); i < 4; i++ {
 		seq.emitStep(i, uint64(1000+i*100), 100)
 	}
+	seq.drain()
 	want := []sentMsg{{1000, 0x92, 60, 100}, {1200, 0x92, 61, 100}, {1300, 0x92, 60, 100}}
 	if !reflect.DeepEqual(*got, want) {
 		t.Errorf("got %v\nwant %v", *got, want)
@@ -277,10 +281,12 @@ func TestVelocityAndLength(t *testing.T) {
 	for i := int64(0); i < 4; i++ {
 		seq.emitStep(i, uint64(float64(i)*step), step)
 	}
-	want := []sentMsg{
+	seq.drain()
+	want := []sentMsg{ // in timestamp order
 		{0, 0x90, 60, 127}, {500_000 - lead, 0x80, 60, 0}, // level 9, gate 0.5
-		{1_000_000, 0x90, 60, 90}, {3_000_000 - lead, 0x80, 60, 0}, // track velocity, len 2
+		{1_000_000, 0x90, 60, 90},                                  // track velocity, len 2: ends at step 3
 		{2_000_000, 0x90, 60, 43}, {2_500_000 - lead, 0x80, 60, 0}, // level 3, gate 0.5
+		{3_000_000 - lead, 0x80, 60, 0},
 	}
 	if !reflect.DeepEqual(*got, want) {
 		t.Errorf("got %v\nwant %v", *got, want)
@@ -304,6 +310,7 @@ func TestNoteOffPrecedesNextNoteOn(t *testing.T) {
 		seq.emitStep(i, uint64(next), stepTicks)
 		next += stepTicks
 	}
+	seq.drain()
 	var lastOff uint64
 	for _, m := range *got {
 		switch m.a & 0xF0 {
@@ -341,5 +348,249 @@ func TestVelLenRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(re.Tracks, p.Tracks) {
 		t.Errorf("tracks changed:\n got  %+v\n want %+v", re.Tracks, p.Tracks)
+	}
+}
+
+// #2: cloning a pattern in a top-level single-track preset and saving keeps
+// both patterns with their vel and len rows.
+func TestCloneThenSaveTopLevelPreset(t *testing.T) {
+	p := &Preset{
+		Name: "legacy", BPM: 150, StepsPerBar: 16, BaseNote: 60, Velocity: 90,
+		Pieces: map[string]int{"k": 0},
+		Bars:   []string{"k....k.........."},
+		Vel:    []string{"3....7.........."},
+		Len:    []string{"2..............."},
+	}
+	tmp := filepath.Join(t.TempDir(), "legacy.json")
+	seq := NewSequencer(destination{}, p, tmp)
+	seq.NewPattern(0)
+	if _, err := seq.Save(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	re, err := loadPreset(tmp)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	pats := re.trackSpecs()[0].patternSpecs()
+	if len(pats) != 2 {
+		t.Fatalf("want 2 patterns, got %d: %+v", len(pats), re)
+	}
+	for i, ps := range pats {
+		if !reflect.DeepEqual(ps.Bars, p.Bars) || !reflect.DeepEqual(ps.Vel, p.Vel) || !reflect.DeepEqual(ps.Len, p.Len) {
+			t.Errorf("pattern %d changed: %+v", i, ps)
+		}
+	}
+	if got := re.trackSpecs()[0].Velocity; got != 90 {
+		t.Errorf("velocity %d, want 90", got)
+	}
+}
+
+// #8: a fractional tempo survives save and reload.
+func TestFractionalBPMRoundTrip(t *testing.T) {
+	p := &Preset{Name: "t", BPM: 165.5, StepsPerBar: 16, BaseNote: 60,
+		Pieces: map[string]int{"k": 0}, Bars: []string{"k..............."}}
+	tmp := filepath.Join(t.TempDir(), "bpm.json")
+	seq := NewSequencer(destination{}, p, tmp)
+	if _, err := seq.Save(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	re, err := loadPreset(tmp)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if re.BPM != 165.5 {
+		t.Errorf("bpm %v, want 165.5", re.BPM)
+	}
+}
+
+// syncPreset is a hit on every step, on key 60 of channel 0.
+func syncPreset(spb int, gate float64) *Preset {
+	bar := ""
+	for i := 0; i < spb; i++ {
+		bar += "k"
+	}
+	return &Preset{Name: "sync", BPM: 150, StepsPerBar: spb, BaseNote: 60, Gate: gate,
+		Pieces: map[string]int{"k": 0}, Bars: []string{bar}}
+}
+
+// runSync feeds events to RunSync and returns when it has consumed them all.
+func runSync(seq *Sequencer, evs []clockEvent) {
+	ch := make(chan clockEvent, len(evs))
+	for _, e := range evs {
+		ch <- e
+	}
+	close(ch)
+	seq.RunSync(ch)
+}
+
+func onsOffs(msgs []sentMsg) (ons, offs []uint64) {
+	for _, m := range msgs {
+		switch {
+		case m.a&0xF0 == 0x90 && m.c > 0:
+			ons = append(ons, m.ts)
+		case m.a&0xF0 == 0x80:
+			offs = append(offs, m.ts)
+		}
+	}
+	return
+}
+
+// #3: Stop while an external clock is running does not panic and releases the
+// sounding note.
+func TestStopDuringSync(t *testing.T) {
+	seq := NewSequencer(destination{}, syncPreset(16, 1), "")
+	got := capture(seq)
+	runSync(seq, []clockEvent{{status: 0xFA}, {status: 0xF8, ts: 1000}})
+	seq.drain()
+	seq.Stop()
+	if seq.Playing() {
+		t.Error("still playing")
+	}
+	_, offs := onsOffs(*got)
+	if len(offs) != 1 {
+		t.Errorf("want the open note released once, got %v", *got)
+	}
+}
+
+// #4: after Stop, a pause and Continue, the first resumed note's length comes
+// from the tempo before the pause, not from the pause.
+func TestContinueDoesNotCountThePause(t *testing.T) {
+	const tick = 1_000_000 // host ticks per clock
+	seq := NewSequencer(destination{}, syncPreset(16, 0.5), "")
+	got := capture(seq)
+	evs := []clockEvent{{status: 0xFA}}
+	ts := uint64(tick)
+	for i := 0; i < 24; i++ {
+		evs = append(evs, clockEvent{status: 0xF8, ts: ts})
+		ts += tick
+	}
+	evs = append(evs, clockEvent{status: 0xFC}, clockEvent{status: 0xFB})
+	ts += 600 * tick // the pause
+	for i := 0; i < 12; i++ {
+		evs = append(evs, clockEvent{status: 0xF8, ts: ts})
+		ts += tick
+	}
+	runSync(seq, evs)
+	seq.drain()
+	lead := uint64(noteOffLeadSec * float64(ticksPerSec()))
+	want := uint64(3*tick) - lead // half of a 6-clock step
+	var on uint64
+	for _, m := range *got {
+		switch {
+		case m.a&0xF0 == 0x90:
+			on = m.ts
+		case m.a&0xF0 == 0x80 && m.ts != 0 && on != 0:
+			if d := m.ts - on; d != want {
+				t.Fatalf("note at %d lasted %d ticks, want %d", on, d, want)
+			}
+			on = 0
+		}
+	}
+}
+
+// #5: with an external clock whose steps alternate long and short, a gate-1
+// note still ends before the next note-on of the same key.
+func TestGateOneFollowsAChangingClock(t *testing.T) {
+	seq := NewSequencer(destination{}, syncPreset(16, 1), "")
+	got := capture(seq)
+	evs := []clockEvent{{status: 0xFA}}
+	ts := uint64(10_000_000)
+	for step := 0; step < 10; step++ {
+		dur := uint64(1_000_000) // per clock: 6 ms-ish steps alternate 100% and 98%
+		if step%2 == 1 {
+			dur = 980_000
+		}
+		for i := 0; i < 6; i++ {
+			evs = append(evs, clockEvent{status: 0xF8, ts: ts})
+			ts += dur
+		}
+	}
+	runSync(seq, evs)
+	seq.drain()
+	ons, offs := onsOffs(*got)
+	if len(ons) != 10 || len(offs) != 9 {
+		t.Fatalf("want 10 ons and 9 offs, got %d and %d", len(ons), len(offs))
+	}
+	for i, off := range offs {
+		if !(ons[i] < off && off < ons[i+1]) {
+			t.Errorf("off %d at %d is not between ons %d and %d", i, off, ons[i], ons[i+1])
+		}
+	}
+}
+
+// #6 and #7: stopping drops what has not been handed to CoreMIDI, ends the keys
+// that have, and leaves nothing behind for the next run.
+func TestHaltDropsQueuedAndReleasesOpenKeys(t *testing.T) {
+	p := &Preset{Name: "h", BPM: 150, StepsPerBar: 16, BaseNote: 60,
+		Tracks: []TrackSpec{
+			{Name: "long", Channel: 0, BaseNote: 60, Gate: 4, Pieces: map[string]int{"k": 0}, Bars: []string{"k..............."}},
+			{Name: "shot", Channel: 1, BaseNote: 40, Pieces: map[string]int{"k": 0}, Bars: []string{"kkkkkkkkkkkkkkkk"}},
+		}}
+	seq := NewSequencer(destination{}, p, "")
+	got := capture(seq)
+	far := nowTicks() + 100*ticksPerSec() // well ahead of real time
+	step := uint64(1_000_000)
+	for i := int64(0); i < 3; i++ {
+		seq.emitStep(i, far+uint64(i)*step, float64(step))
+	}
+	seq.mu.Lock()
+	seq.handoffDue(far) // only step 0 has left: both its note-ons
+	seq.mu.Unlock()
+	if len(*got) != 2 {
+		t.Fatalf("want 2 messages handed over, got %v", *got)
+	}
+	seq.halt(true)
+	seq.drain()
+	lead := uint64(noteOffLeadSec*float64(ticksPerSec())) + 1
+	var offs, ons, ccs int
+	for _, m := range (*got)[2:] {
+		switch m.a & 0xF0 {
+		case 0x80:
+			offs++
+			if m.ts != far+lead { // the note-ons are still ahead, so the off follows them
+				t.Errorf("off at %d, want %d", m.ts, far+lead)
+			}
+		case 0x90:
+			ons++
+		case 0xB0:
+			ccs++
+		}
+	}
+	if ons != 0 || offs != 2 || ccs != 2 {
+		t.Errorf("after halt: %d note-ons, %d note-offs, %d all-notes-off; want 0, 2, 2", ons, offs, ccs)
+	}
+	// A new run gets no release left over from the old one.
+	before := len(*got)
+	for i := int64(0); i < 5; i++ {
+		seq.emitStep(i, far+uint64(100+i)*step, float64(step))
+	}
+	seq.drain()
+	_, late := onsOffs((*got)[before:])
+	if len(late) != 1 || late[0] != far+104*step-(lead-1) {
+		t.Errorf("want one release, at the new note's fourth step; got %v", late)
+	}
+}
+
+// #9: a grid that does not divide 96 clocks keeps its bar length. 20 steps per
+// bar is 4.8 clocks per step.
+func TestSyncGridThatDoesNotDivideTheBar(t *testing.T) {
+	const tick = 1_000_000
+	seq := NewSequencer(destination{}, syncPreset(20, 0), "")
+	got := capture(seq)
+	evs := []clockEvent{{status: 0xFA}}
+	for i := 0; i < 96; i++ {
+		evs = append(evs, clockEvent{status: 0xF8, ts: uint64(10_000_000 + i*tick)})
+	}
+	runSync(seq, evs)
+	seq.drain()
+	ons, _ := onsOffs(*got)
+	if len(ons) != 20 {
+		t.Fatalf("want 20 steps in 96 clocks, got %d", len(ons))
+	}
+	for k, on := range ons {
+		want := uint64(10_000_000 + k*4_800_000)
+		if d := int64(on) - int64(want); d < -1 || d > 1 {
+			t.Errorf("step %d at %d, want %d", k, on, want)
+		}
 	}
 }

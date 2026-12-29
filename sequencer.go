@@ -79,6 +79,15 @@ type Sequencer struct {
 	// send delivers one 3-byte message at host-time ts (0 = now). It is send3 to
 	// dest except in tests, which record what would be sent.
 	send func(ts uint64, a, b, c byte)
+
+	// Output queue, guarded by mu. See handoffLeadSec.
+	queue []queuedMsg
+	qseq  uint64
+	held  []heldNote       // whole-step notes waiting for their end step
+	open  map[keyID]uint64 // keys with a note-on sent and no note-off yet -> note-on time
+	// manualDispatch stops events leaving on their own; tests set it and call
+	// drain, so what is sent does not depend on wall-clock time.
+	manualDispatch bool
 }
 
 func NewSequencer(dest destination, p *Preset, path string) *Sequencer {
@@ -131,6 +140,8 @@ func NewSequencer(dest destination, p *Preset, path string) *Sequencer {
 		tracks: tracks, scenes: scenes, bpm: p.BPM, stepsPerBar: p.StepsPerBar,
 	}
 	s.send = func(ts uint64, a, b, c byte) { send3(s.dest, ts, a, b, c) }
+	s.open = map[keyID]uint64{}
+	go s.dispatch()
 	if len(scenes) > 0 {
 		s.applyScene(0)
 	}
@@ -313,7 +324,7 @@ func (s *Sequencer) ToggleMute(track int) {
 	}
 	s.mu.Unlock()
 	if muted {
-		send3(s.dest, 0, 0xB0|byte(ch), 123, 0)
+		s.send(0, 0xB0|byte(ch), 123, 0)
 	}
 }
 
@@ -333,16 +344,26 @@ func (s *Sequencer) Start() {
 	if s.playing.Swap(true) {
 		return
 	}
-	s.stopCh = make(chan struct{})
-	go s.run(s.stopCh)
+	stop := make(chan struct{})
+	s.mu.Lock()
+	s.stopCh = stop
+	s.mu.Unlock()
+	go s.run(stop)
 }
 
+// Stop ends playback from either clock. With the internal clock it stops the
+// run loop; in sync mode there is no run loop and stopCh is nil.
 func (s *Sequencer) Stop() {
-	if !s.playing.Swap(false) {
-		return
+	wasPlaying := s.playing.Swap(false)
+	s.mu.Lock()
+	if s.stopCh != nil {
+		close(s.stopCh)
+		s.stopCh = nil
 	}
-	close(s.stopCh)
-	s.allNotesOff()
+	s.mu.Unlock()
+	if wasPlaying {
+		s.halt(true)
+	}
 }
 
 // defaultVelocity is the velocity of a hit when neither the step nor the track
@@ -358,20 +379,164 @@ const defaultGateSteps = 0.0
 
 // noteOffLeadSec pulls every note-off this much ahead of its nominal time.
 // Invariant it protects: a note-off that ends on a step must not land after a
-// note-on for the same key on that step, or it would cut the new note. The two
-// timestamps are computed along different float paths and can differ by one host
-// tick (about 42 ns on Apple silicon); 1 microsecond is well above that and far
-// below anything audible.
+// note-on for the same key on that step, or it would cut the new note. 1
+// microsecond is far below anything audible. For whole-step lengths the off is
+// stamped from the boundary step's own time, so the order holds at any tempo;
+// for fractional lengths the end is predicted from the step duration at the
+// note-on, and a tempo that speeds up during the note can still overrun.
 const noteOffLeadSec = 1e-6
 
-// emitStep latches pending swaps at the bar boundary, then sends the notes for
-// the given global step counter at host-time `fire`. stepTicks is the duration
-// of one step in host ticks; a hit with a note length gets its note-off stamped
-// at fire + length*stepTicks, on the same clock as the note-on. Shared by the
-// internal clock and the DAW-sync loop.
+// handoffLeadSec is how long before its timestamp an event is given to CoreMIDI.
+// Events wait in the sequencer's own queue until then, because CoreMIDI cannot
+// take one client's event back: MIDIFlushOutput cancels every client's events
+// for the destination (observed 2026-12-29, macOS 15.3, two processes sending to
+// one virtual destination). So Stop can drop what is still queued, and only a
+// note due within this lead of the stop has already left.
+// Heuristic: 10 ms. Larger tolerates a longer stall of this process before an
+// event goes out late; smaller narrows the window in which Stop is too late.
+// The dispatcher polls every dispatchPollSec, so the margin against lateness is
+// the difference. Set with --handoff-ms.
+var handoffLeadSec = 0.010
+
+// dispatchPollSec is how often the dispatcher looks for events that have come
+// within handoffLeadSec of their timestamp. Heuristic: 1 ms, a tenth of the lead.
+const dispatchPollSec = 0.001
+
+// queuedMsg is one 3-byte message waiting for its handoff time.
+type queuedMsg struct {
+	ts      uint64
+	seq     uint64 // insertion order, to keep equal timestamps in send order
+	a, b, c byte
+}
+
+// heldNote is a note whose length is a whole number of steps. Its note-off is
+// not predicted; it is sent when step endCounter arrives, stamped from that
+// step's time.
+type heldNote struct {
+	endCounter int64
+	ch, note   byte
+}
+
+type keyID struct{ ch, note byte }
+
+// schedule queues a message for host-time ts and hands over anything already
+// due. Caller holds mu.
+func (s *Sequencer) schedule(ts uint64, a, b, c byte) {
+	s.qseq++
+	m := queuedMsg{ts: ts, seq: s.qseq, a: a, b: b, c: c}
+	i := len(s.queue)
+	for i > 0 && s.queue[i-1].ts > ts {
+		i--
+	}
+	s.queue = append(s.queue, queuedMsg{})
+	copy(s.queue[i+1:], s.queue[i:])
+	s.queue[i] = m
+	if !s.manualDispatch {
+		s.handoffDue(nowTicks() + uint64(handoffLeadSec*float64(ticksPerSec())))
+	}
+}
+
+// handoffDue sends every queued message stamped at or before limit, in order,
+// and records which keys are open (note-on sent, note-off not yet). Caller
+// holds mu.
+func (s *Sequencer) handoffDue(limit uint64) {
+	n := 0
+	for n < len(s.queue) && s.queue[n].ts <= limit {
+		m := s.queue[n]
+		s.send(m.ts, m.a, m.b, m.c)
+		k := keyID{m.a & 0x0F, m.b}
+		switch {
+		case m.a&0xF0 == 0x90 && m.c > 0:
+			s.open[k] = m.ts
+		case m.a&0xF0 == 0x80 || m.a&0xF0 == 0x90:
+			delete(s.open, k)
+		}
+		n++
+	}
+	s.queue = s.queue[n:]
+}
+
+// dispatch hands queued events to CoreMIDI as they come within handoffLeadSec
+// of their timestamps. One per sequencer, for its lifetime.
+func (s *Sequencer) dispatch() {
+	lead := uint64(handoffLeadSec * float64(ticksPerSec()))
+	for {
+		time.Sleep(time.Duration(dispatchPollSec * float64(time.Second)))
+		s.mu.Lock()
+		if !s.manualDispatch && len(s.queue) > 0 {
+			s.handoffDue(nowTicks() + lead)
+		}
+		s.mu.Unlock()
+	}
+}
+
+// halt silences this sequencer's output when the transport stops or jumps:
+// events still queued are dropped, every key whose note-on has been sent gets a
+// note-off, then, if allOff, all-notes-off goes to each channel in use. A
+// note-on that was already handed to CoreMIDI for a time still ahead cannot be
+// recalled; its note-off is stamped just after it, so it sounds for
+// noteOffLeadSec at most.
+func (s *Sequencer) halt(allOff bool) {
+	s.mu.Lock()
+	s.queue = s.queue[:0]
+	s.held = s.held[:0]
+	now := nowTicks()
+	lead := uint64(noteOffLeadSec*float64(ticksPerSec())) + 1
+	for k, onTs := range s.open {
+		ts := uint64(0)
+		if onTs > now {
+			ts = onTs + lead
+		}
+		s.send(ts, 0x80|k.ch, k.note, 0)
+		delete(s.open, k)
+	}
+	if allOff {
+		chans := map[int]bool{}
+		for _, t := range s.tracks {
+			chans[t.channel&0x0F] = true
+		}
+		for ch := range chans {
+			s.send(0, 0xB0|byte(ch), 123, 0)
+		}
+	}
+	s.mu.Unlock()
+}
+
+// drain hands over everything queued, whatever its timestamp. For tests.
+func (s *Sequencer) drain() {
+	s.mu.Lock()
+	s.handoffDue(^uint64(0))
+	s.mu.Unlock()
+}
+
+// emitStep latches pending swaps at the bar boundary, then schedules the notes
+// for the given global step counter at host-time `fire`. stepTicks is the
+// duration of one step in host ticks, used to place the note-off of a hit whose
+// length is not a whole number of steps. Shared by the internal clock and the
+// DAW-sync loop.
 func (s *Sequencer) emitStep(counter int64, fire uint64, stepTicks float64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.emitStepLocked(counter, fire, stepTicks)
+}
+
+func (s *Sequencer) emitStepLocked(counter int64, fire uint64, stepTicks float64) {
+	lead := uint64(noteOffLeadSec * float64(ticksPerSec()))
+	if lead < 1 {
+		lead = 1
+	}
+	// Whole-step notes that end on this step are released first, stamped from
+	// this step's time, so they precede any note-on here whatever the tempo did.
+	kept := s.held[:0]
+	for _, h := range s.held {
+		if h.endCounter <= counter {
+			s.schedule(fire-lead, 0x80|h.ch, h.note, 0)
+		} else {
+			kept = append(kept, h)
+		}
+	}
+	s.held = kept
+
 	if s.stepsPerBar > 0 && counter%int64(s.stepsPerBar) == 0 {
 		for _, t := range s.tracks {
 			t.active = t.pending
@@ -390,25 +555,30 @@ func (s *Sequencer) emitStep(counter int64, fire uint64, stepTicks float64) {
 		}
 		step := int(counter % int64(n))
 		idx := c[step]
-		if idx >= 0 {
-			note := t.baseNote + idx
-			if note >= 0 && note <= 127 {
-				vel := t.velocity
-				if step < len(p.vels) && p.vels[step] > 0 {
-					vel = p.vels[step]
-				}
-				length := t.gate
-				if step < len(p.lens) && p.lens[step] > 0 {
-					length = float64(p.lens[step])
-				}
-				ch := byte(t.channel & 0x0F)
-				s.send(fire, 0x90|ch, byte(note), byte(vel))
-				if length > 0 && stepTicks > 0 {
-					// Sent now with a future timestamp; see noteOffLeadSec.
-					lead := uint64(noteOffLeadSec * float64(ticksPerSec()))
-					s.send(fire+uint64(length*stepTicks)-lead, 0x80|ch, byte(note), 0)
-				}
-			}
+		if idx < 0 {
+			continue
+		}
+		note := t.baseNote + idx
+		if note < 0 || note > 127 {
+			continue
+		}
+		vel := t.velocity
+		if step < len(p.vels) && p.vels[step] > 0 {
+			vel = p.vels[step]
+		}
+		length := t.gate
+		if step < len(p.lens) && p.lens[step] > 0 {
+			length = float64(p.lens[step])
+		}
+		ch := byte(t.channel & 0x0F)
+		s.schedule(fire, 0x90|ch, byte(note), byte(vel))
+		switch {
+		case length <= 0:
+			// no note-off
+		case length == float64(int64(length)):
+			s.held = append(s.held, heldNote{endCounter: counter + int64(length), ch: ch, note: byte(note)})
+		case stepTicks > 0:
+			s.schedule(fire+uint64(length*stepTicks)-lead, 0x80|ch, byte(note), 0)
 		}
 	}
 	if maxLen > 0 {
@@ -416,80 +586,91 @@ func (s *Sequencer) emitStep(counter int64, fire uint64, stepTicks float64) {
 	}
 }
 
+// lookaheadSec is how far ahead of real time the internal clock generates
+// steps into the queue. Heuristic carried over from the first version: 50 ms,
+// against a 5 ms sleep between passes.
+const lookaheadSec = 0.05
+
 func (s *Sequencer) run(stop chan struct{}) {
 	tps := float64(ticksPerSec())
-	lookahead := uint64(0.05 * tps)
+	lookahead := uint64(lookaheadSec * tps)
 	nextFire := float64(nowTicks())
 	var counter int64
 	for {
-		select {
-		case <-stop:
-			return
-		default:
-		}
 		now := nowTicks()
 		for uint64(nextFire) <= now+lookahead {
 			s.mu.Lock()
+			select {
+			case <-stop:
+				// Stop has run or is about to; anything scheduled now would
+				// outlive halt.
+				s.mu.Unlock()
+				return
+			default:
+			}
 			stepTicks := 240.0 / (s.bpm * float64(s.stepsPerBar)) * tps
+			s.emitStepLocked(counter, uint64(nextFire), stepTicks)
 			s.mu.Unlock()
-			s.emitStep(counter, uint64(nextFire), stepTicks)
 			counter++
 			nextFire += stepTicks
 		}
-		time.Sleep(5 * time.Millisecond)
+		select {
+		case <-stop:
+			return
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 }
 
-// allNotesOff silences every channel in use (used on stop).
-func (s *Sequencer) allNotesOff() {
-	s.mu.Lock()
-	chans := map[int]bool{}
-	for _, t := range s.tracks {
-		chans[t.channel&0x0F] = true
-	}
-	s.mu.Unlock()
-	for ch := range chans {
-		send3(s.dest, 0, 0xB0|byte(ch), 123, 0)
-	}
-}
+// clocksPerBar is the number of MIDI Beat Clock ticks in one bar: 24 per
+// quarter note, four quarter notes. Invariant of the sync mode: bars are 4/4.
+const clocksPerBar = 96
 
-// ticksPerStep is MIDI clocks (24 PPQ) per grid step: 96 clocks/bar / steps.
-func (s *Sequencer) ticksPerStep() int64 {
-	if s.stepsPerBar <= 0 {
-		return 6
-	}
-	t := int64(96 / s.stepsPerBar)
-	if t < 1 {
-		t = 1
-	}
-	return t
-}
+// syncTickWindow bounds how many recent clock intervals the tempo estimate
+// averages. Heuristic: one quarter note of clocks. The estimate uses the clocks
+// of the last step when a step is shorter than that.
+const syncTickWindow = 24
 
 // RunSync slaves the sequencer to incoming MIDI Beat Clock from `events`
-// (the DAW). Steps fire on tick boundaries at each tick's host timestamp, so
-// timing is owned by the DAW's clock, not our process scheduling.
+// (the DAW). Step k sits k*96/steps_per_bar clocks after Start. When that is a
+// whole number the step fires at that clock's host timestamp; when it is not
+// (a grid that does not divide 96), it fires the fraction of a clock later,
+// using the recent clock interval. Timing is owned by the DAW's clock, not our
+// process scheduling.
 func (s *Sequencer) RunSync(events <-chan clockEvent) {
-	tps := s.ticksPerStep()
-	var tickCount int64
-	expectFirst := false
-	// Step duration for note lengths. The DAW owns tempo here, so it is taken
-	// from the interval between the last two steps; until two steps have been
-	// seen, from the preset's bpm.
-	var lastFire uint64
 	s.mu.Lock()
-	stepTicks := 240.0 / (s.bpm * float64(s.stepsPerBar)) * float64(ticksPerSec())
+	spb := int64(s.stepsPerBar)
+	if spb < 1 {
+		spb = 1
+	}
+	// Clock interval before any has been measured: from the preset's bpm.
+	tickInterval := float64(ticksPerSec()) * 60.0 / (s.bpm * 24.0)
 	s.mu.Unlock()
+
+	var tickCount int64  // index of the current clock since Start
+	var nextStep int64   // next step index to emit
+	var recent []uint64  // timestamps of clocks since the transport last started or resumed
+	expectFirst := false // next clock is tick 0
+
+	// A pause must not be measured as a long clock interval, so the history is
+	// dropped whenever the transport starts, stops or resumes. tickInterval
+	// keeps its last value, which seeds the first steps after Continue.
 	for ev := range events {
 		switch ev.status {
 		case 0xFA: // start: reset to top, next clock is tick 0
+			s.halt(false)
 			expectFirst = true
-			lastFire = 0
+			nextStep = 0
+			recent = recent[:0]
 			s.playing.Store(true)
 		case 0xFB: // continue
+			recent = recent[:0]
 			s.playing.Store(true)
 		case 0xFC: // stop
-			s.playing.Store(false)
-			s.allNotesOff()
+			recent = recent[:0]
+			if s.playing.Swap(false) {
+				s.halt(true)
+			}
 		case 0xF8: // clock tick
 			if !s.playing.Load() {
 				continue
@@ -500,22 +681,44 @@ func (s *Sequencer) RunSync(events <-chan clockEvent) {
 			} else {
 				tickCount++
 			}
-			if tickCount%tps == 0 {
-				fire := ev.ts
-				if fire == 0 {
-					fire = nowTicks()
+			ts := ev.ts
+			if ts == 0 {
+				ts = nowTicks()
+			}
+			recent = append(recent, ts)
+			if len(recent) > syncTickWindow+1 {
+				recent = recent[len(recent)-(syncTickWindow+1):]
+			}
+			if len(recent) >= 2 {
+				m := int64(len(recent) - 1)
+				if perStep := (clocksPerBar + spb - 1) / spb; m > perStep {
+					m = perStep
 				}
-				if lastFire != 0 && fire > lastFire {
-					stepTicks = float64(fire - lastFire)
+				first := recent[int64(len(recent))-1-m]
+				if ts > first {
+					tickInterval = float64(ts-first) / float64(m)
 				}
-				lastFire = fire
-				s.emitStep(tickCount/tps, fire, stepTicks)
+			}
+			// Emit every step k with tickCount <= k*96/spb < tickCount+1, in
+			// integers: tickCount*spb <= k*96 < (tickCount+1)*spb.
+			for nextStep*clocksPerBar < (tickCount+1)*spb {
+				if pos := nextStep * clocksPerBar; pos >= tickCount*spb {
+					frac := float64(pos-tickCount*spb) / float64(spb)
+					fire := ts + uint64(frac*tickInterval)
+					stepTicks := float64(clocksPerBar) / float64(spb) * tickInterval
+					s.emitStep(nextStep, fire, stepTicks)
+				}
+				nextStep++
 			}
 		case 0xF2: // song position pointer: position in MIDI beats (16th notes)
 			beats := int64(ev.d1) | int64(ev.d2)<<7
 			// 16th note = 6 clocks; align tickCount so the next tick lands right.
 			tickCount = beats*6 - 1
 			expectFirst = false
+			// First step at or after the next clock: ceil((tickCount+1)*spb/96).
+			nextStep = ((tickCount+1)*spb + clocksPerBar - 1) / clocksPerBar
+			recent = recent[:0]
+			s.halt(false) // held notes belong to the position we left
 		}
 	}
 }
@@ -559,8 +762,10 @@ func (s *Sequencer) Save() (string, error) {
 	for _, sc := range s.scenes {
 		sceneSpecs = append(sceneSpecs, SceneSpec{Name: sc.name, Active: append([]int(nil), sc.active...)})
 	}
-	out := &Preset{Name: s.presetName, BPM: float64(int(s.bpm + 0.5)), StepsPerBar: spb, Notes: s.notes, Scenes: sceneSpecs}
-	if s.multi || len(specs) > 1 {
+	out := &Preset{Name: s.presetName, BPM: s.bpm, StepsPerBar: spb, Notes: s.notes, Scenes: sceneSpecs}
+	// The top-level single-track form holds one pattern. A track that has a bank
+	// is written in the tracks form, or its patterns would be lost.
+	if s.multi || len(specs) > 1 || len(specs[0].Patterns) > 0 {
 		out.Tracks = specs
 	} else {
 		out.Channel = specs[0].Channel

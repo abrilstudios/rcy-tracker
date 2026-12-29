@@ -26,7 +26,10 @@ static void init_timebase() {
     g_ticks_per_sec = 1e9 * (double)tb.denom / (double)tb.numer;
 }
 static uint64_t now_ticks() { return mach_absolute_time(); }
-static uint64_t ticks_per_sec() { return (uint64_t)g_ticks_per_sec; }
+static uint64_t ticks_per_sec() {
+    if (g_ticks_per_sec == 0) init_timebase(); // callers before midiInit, such as tests
+    return (uint64_t)g_ticks_per_sec;
+}
 
 // --- client / port ---------------------------------------------------------
 static MIDIClientRef g_client = 0;
