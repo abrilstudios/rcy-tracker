@@ -285,9 +285,9 @@ func TestVelocityAndLength(t *testing.T) {
 	seq.drain()
 	want := []sentMsg{ // in timestamp order
 		{0, 0x90, 60, 127}, {500_000 - lead, 0x80, 60, 0}, // level 9, gate 0.5
-		{1_000_000, 0x90, 60, 90},                                  // track velocity, len 2: ends at step 3
+		{1_000_000, 0x90, 60, 90},                                  // track velocity, len 2: would end at step 3,
+		{2_000_000 - lead, 0x80, 60, 0},                            // but the same key is struck at step 2, which ends it
 		{2_000_000, 0x90, 60, 43}, {2_500_000 - lead, 0x80, 60, 0}, // level 3, gate 0.5
-		{3_000_000 - lead, 0x80, 60, 0},
 	}
 	if !reflect.DeepEqual(*got, want) {
 		t.Errorf("got %v\nwant %v", *got, want)
@@ -645,10 +645,11 @@ func TestLenAtLongHold(t *testing.T) {
 	}
 	seq.drain()
 	ons, offs := onsOffs(*got)
-	// Bar 1 holds 36 steps (gate). Bar 2 holds 120, so it is still sounding when
-	// the pattern comes round to bar 1 again at step 192, and ends at step 216.
+	// Bar 1 holds 36 steps (gate). Bar 2 holds 120, past the end of the pattern,
+	// so it is still sounding when bar 1 strikes the same key again at step 192,
+	// which ends it there.
 	wantOns := []uint64{1_000_000, 1_096_000, 1_192_000}
-	wantOffs := []uint64{1_036_000 - lead, 1_216_000 - lead}
+	wantOffs := []uint64{1_036_000 - lead, 1_192_000 - lead}
 	if !reflect.DeepEqual(ons, wantOns) || !reflect.DeepEqual(offs, wantOffs) {
 		t.Errorf("ons %v offs %v\nwant %v %v", ons, offs, wantOns, wantOffs)
 	}
@@ -745,5 +746,87 @@ func TestLenAtBendAtRoundTripAndValidation(t *testing.T) {
 		if err := bad[i].validate(); err == nil {
 			t.Errorf("bad preset %d was accepted", i)
 		}
+	}
+}
+
+// #15: a bend already handed to CoreMIDI for a time still ahead is followed by
+// the reset, not preceded by it.
+func TestHaltCentresWheelAfterHandedBend(t *testing.T) {
+	p := &Preset{Name: "w", BPM: 150, StepsPerBar: 16,
+		Tracks: []TrackSpec{{Name: "tail", Channel: 2, BaseNote: 60, Gate: 4,
+			Pieces: map[string]int{"b": 0}, Bars: []string{"b..............."},
+			BendAt: map[string]int{"1:2": 4096}}}}
+	seq := NewSequencer(destination{}, p, "")
+	got := capture(seq)
+	far := nowTicks() + 100*ticksPerSec()
+	step := uint64(1_000_000)
+	seq.emitStep(0, far, float64(step))
+	seq.emitStep(1, far+step, float64(step))
+	seq.drain() // the bend at step 1 has left, stamped ahead of real time
+	before := len(*got)
+	seq.halt(true)
+	lead := uint64(noteOffLeadSec*float64(ticksPerSec())) + 1
+	var reset *sentMsg
+	for i := range (*got)[before:] {
+		m := (*got)[before+i]
+		if m.a == 0xE2 {
+			reset = &m
+		}
+	}
+	if reset == nil || reset.b != 0 || reset.c != 0x40 || reset.ts != far+step+lead {
+		t.Fatalf("want centre at %d, got %v in %v", far+step+lead, reset, (*got)[before:])
+	}
+}
+
+// #16: a hit on a key that an earlier note still holds releases the earlier
+// note just before the attack and withdraws its later release, for whole and
+// fractional lengths. Another key leaves the hold alone.
+func TestRetriggerRetiresEarlierRelease(t *testing.T) {
+	for _, length := range []float64{21, 21.5} {
+		p := &Preset{Name: "r", BPM: 150, StepsPerBar: 16,
+			Tracks: []TrackSpec{{Name: "tail", Channel: 2, BaseNote: 60, Gate: 4,
+				Pieces: map[string]int{"b": 0}, Bars: []string{"b..............."},
+				LenAt: map[string]float64{"1:1": length}}}}
+		seq := NewSequencer(destination{}, p, "")
+		got := capture(seq)
+		const step = 1_000_000
+		lead := uint64(noteOffLeadSec * float64(ticksPerSec()))
+		for i := int64(0); i < 40; i++ {
+			seq.emitStep(i, uint64(10*step+i*step), step)
+		}
+		seq.drain()
+		ons, offs := onsOffs(*got)
+		wantOns := []uint64{10 * step, 26 * step, 42 * step}
+		wantOffs := []uint64{26*step - lead, 42*step - lead} // the third note is still held at step 40
+		if length != float64(int64(length)) {
+			// a fractional end is predicted at the note-on, so it is already queued
+			wantOffs = append(wantOffs, 42*step+uint64(length*step)-lead)
+		}
+		if !reflect.DeepEqual(ons, wantOns) || !reflect.DeepEqual(offs, wantOffs) {
+			t.Errorf("len %v: ons %v offs %v\nwant %v %v", length, ons, offs, wantOns, wantOffs)
+		}
+	}
+
+	p := &Preset{Name: "k", BPM: 150, StepsPerBar: 16,
+		Tracks: []TrackSpec{{Name: "tail", Channel: 2, BaseNote: 60, Gate: 1,
+			Pieces: map[string]int{"a": 0, "b": 7},
+			Bars:   []string{"a...............", "b..............."},
+			LenAt:  map[string]float64{"1:1": 21}}}}
+	seq := NewSequencer(destination{}, p, "")
+	got := capture(seq)
+	const step = 1_000_000
+	lead := uint64(noteOffLeadSec * float64(ticksPerSec()))
+	for i := int64(0); i < 30; i++ {
+		seq.emitStep(i, uint64(10*step+i*step), step)
+	}
+	seq.drain()
+	var aOff uint64
+	for _, m := range *got {
+		if m.a == 0x82 && m.b == 60 {
+			aOff = m.ts
+		}
+	}
+	if aOff != 31*step-lead {
+		t.Errorf("hold on key 60 under key 67 should end at step 21 (%d), ended at %d", 31*step-lead, aOff)
 	}
 }

@@ -89,7 +89,7 @@ type Sequencer struct {
 	qseq  uint64
 	held  []heldNote       // whole-step notes waiting for their end step
 	open  map[keyID]uint64 // keys with a note-on sent and no note-off yet -> note-on time
-	bent  map[byte]bool    // channels whose pitch wheel was last sent off centre
+	bent  map[byte]uint64  // channels whose last wheel value sent is off centre -> its timestamp
 	// manualDispatch stops events leaving on their own; tests set it and call
 	// drain, so what is sent does not depend on wall-clock time.
 	manualDispatch bool
@@ -148,7 +148,7 @@ func NewSequencer(dest destination, p *Preset, path string) *Sequencer {
 	}
 	s.send = func(ts uint64, a, b, c byte) { send3(s.dest, ts, a, b, c) }
 	s.open = map[keyID]uint64{}
-	s.bent = map[byte]bool{}
+	s.bent = map[byte]uint64{}
 	go s.dispatch()
 	if len(scenes) > 0 {
 		s.applyScene(0)
@@ -474,7 +474,7 @@ func (s *Sequencer) handoffDue(limit uint64) {
 			if int(m.b)|int(m.c)<<7 == bendCentre {
 				delete(s.bent, m.a&0x0F)
 			} else {
-				s.bent[m.a&0x0F] = true
+				s.bent[m.a&0x0F] = m.ts
 			}
 		}
 		n++
@@ -516,9 +516,16 @@ func (s *Sequencer) halt(allOff bool) {
 		s.send(ts, 0x80|k.ch, k.note, 0)
 		delete(s.open, k)
 	}
-	// A wheel left off centre would detune whatever plays the channel next.
-	for ch := range s.bent {
-		s.send(0, 0xE0|ch, byte(bendCentre&0x7F), byte(bendCentre>>7))
+	// A wheel left off centre would detune whatever plays the channel next. Like
+	// a note-on, a bend already handed to CoreMIDI for a time still ahead cannot
+	// be recalled, so the reset is stamped just after it; sent now, it would
+	// arrive first and the bend would stand.
+	for ch, bendTs := range s.bent {
+		ts := uint64(0)
+		if bendTs > now {
+			ts = bendTs + lead
+		}
+		s.send(ts, 0xE0|ch, byte(bendCentre&0x7F), byte(bendCentre>>7))
 		delete(s.bent, ch)
 	}
 	if allOff {
@@ -611,6 +618,7 @@ func (s *Sequencer) emitStepLocked(counter int64, fire uint64, stepTicks float64
 		if v, ok := p.lenAt[step]; ok {
 			length = v
 		}
+		s.retireRelease(ch, byte(note), fire, lead)
 		s.schedule(fire, 0x90|ch, byte(note), byte(vel))
 		switch {
 		case length <= 0:
@@ -623,6 +631,39 @@ func (s *Sequencer) emitStepLocked(counter int64, fire uint64, stepTicks float64
 	}
 	if maxLen > 0 {
 		s.curStep.Store(counter % int64(maxLen))
+	}
+}
+
+// retireRelease handles a note-on for a key that an earlier note is still
+// holding. MIDI 1.0 names a note by channel and key only, so the earlier note's
+// release, arriving later, would end the new note instead. The earlier note is
+// therefore released just before the new attack at `fire` and its pending
+// release is withdrawn. A key with no pending release (a note with no length)
+// gets nothing. A predicted release already handed to CoreMIDI cannot be
+// withdrawn; that needs a fractional length ending within handoffLeadSec after
+// the new attack. Caller holds mu.
+func (s *Sequencer) retireRelease(ch, note byte, fire, lead uint64) {
+	pending := false
+	kept := s.held[:0]
+	for _, h := range s.held {
+		if h.ch == ch && h.note == note {
+			pending = true
+			continue
+		}
+		kept = append(kept, h)
+	}
+	s.held = kept
+	q := s.queue[:0]
+	for _, m := range s.queue {
+		if m.a == 0x80|ch && m.b == note && m.ts > fire-lead {
+			pending = true
+			continue
+		}
+		q = append(q, m)
+	}
+	s.queue = q
+	if pending {
+		s.schedule(fire-lead, 0x80|ch, note, 0)
 	}
 }
 
