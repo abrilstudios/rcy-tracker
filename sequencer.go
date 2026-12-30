@@ -96,6 +96,13 @@ type Sequencer struct {
 }
 
 func NewSequencer(dest destination, p *Preset, path string) *Sequencer {
+	s := newSequencerState(dest, p, path)
+	go s.dispatch()
+	return s
+}
+
+// Offline renders own their queue and must never start the realtime dispatcher.
+func newSequencerState(dest destination, p *Preset, path string) *Sequencer {
 	specs := p.trackSpecs()
 	tracks := make([]*Track, 0, len(specs))
 	for _, sp := range specs {
@@ -149,7 +156,6 @@ func NewSequencer(dest destination, p *Preset, path string) *Sequencer {
 	s.send = func(ts uint64, a, b, c byte) { send3(s.dest, ts, a, b, c) }
 	s.open = map[keyID]uint64{}
 	s.bent = map[byte]uint64{}
-	go s.dispatch()
 	if len(scenes) > 0 {
 		s.applyScene(0)
 	}
@@ -579,21 +585,15 @@ func (s *Sequencer) emitStep(counter int64, fire uint64, stepTicks float64) {
 }
 
 func (s *Sequencer) emitStepLocked(counter int64, fire uint64, stepTicks float64) {
-	lead := uint64(noteOffLeadSec * float64(ticksPerSec()))
+	s.emitAtRate(counter, fire, stepTicks, float64(ticksPerSec()))
+}
+
+func (s *Sequencer) emitAtRate(counter int64, fire uint64, stepTicks, tickRate float64) {
+	lead := uint64(noteOffLeadSec * tickRate)
 	if lead < 1 {
 		lead = 1
 	}
-	// Whole-step notes that end on this step are released first, stamped from
-	// this step's time, so they precede any note-on here whatever the tempo did.
-	kept := s.held[:0]
-	for _, h := range s.held {
-		if h.endCounter <= counter {
-			s.schedule(fire-lead, 0x80|h.ch, h.note, 0)
-		} else {
-			kept = append(kept, h)
-		}
-	}
-	s.held = kept
+	s.releaseHeld(counter, fire, lead)
 
 	if s.stepsPerBar > 0 && counter%int64(s.stepsPerBar) == 0 {
 		for _, t := range s.tracks {
@@ -652,6 +652,20 @@ func (s *Sequencer) emitStepLocked(counter int64, fire uint64, stepTicks float64
 	if maxLen > 0 {
 		s.curStep.Store(counter % int64(maxLen))
 	}
+}
+
+func (s *Sequencer) releaseHeld(counter int64, fire, lead uint64) {
+	// Whole-step notes that end on this step are released first, stamped from
+	// this step's time, so they precede any note-on here whatever the tempo did.
+	kept := s.held[:0]
+	for _, h := range s.held {
+		if h.endCounter <= counter {
+			s.schedule(fire-lead, 0x80|h.ch, h.note, 0)
+		} else {
+			kept = append(kept, h)
+		}
+	}
+	s.held = kept
 }
 
 // retireRelease handles a note-on for a key that an earlier note is still
