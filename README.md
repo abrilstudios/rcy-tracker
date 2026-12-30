@@ -176,3 +176,58 @@ save but has no keys to edit them. See `presets/accents.json`.
 rcy-tracker is the sequencer engine. The `rcy` repo holds the breakbeat slicer,
 hardware-sampler control, and the curated preset content it loads via
 `--preset-dir`. Loosely coupled by the preset JSON format only.
+
+## Offline render with Atlantis
+
+Build on macOS with Go 1.25, the C++17 toolchain and an adjacent Atlantis checkout.
+The optional adapter links the same S950 and S1000 engine as Atlantis Headless.
+Normal tracker builds do not require it.
+
+```sh
+CGO_ENABLED=1 go build -o rcy-tracker .
+make -C offline ATLANTIS=../../atlantis
+./rcy-tracker render preset.json --renderer ./offline/rcy-render \
+  --program 1=backbeat.json --program 2=top.json --program 3=bottom.json \
+  --out take.wav --stems
+```
+
+Supply your own preset and Atlantis program paths. Paths inside each program
+resolve against the program directory. Map preset channels 0 through 15 to
+MIDI channels 1 through 16. Tracks sharing a channel share a program and its
+voice pool. Different channels render on independent sampler instances.
+The command writes stereo float32 take.wav, take.plan.json and optionally
+take.ch1.wav etc. Use a new output name each time. The mix sums channels
+at unity. Peak values above 1 indicate overload for fixed-point playback.
+Plans contain absolute program paths, so review them before sharing.
+
+The first scene plays for the longest active pattern. Shorter patterns wrap.
+Use --bars 8 for an explicit duration, --sr 48000 for sample rate and
+--tail-ms 250 to let voices ring after the last step. A zero tail gives
+exact loop length. Audio outside that window is cropped. No loop preroll,
+external clock input or artificial note-offs are applied. The virtual clock
+has no hardware handoff window, so pending fractional releases remain
+cancellable until their event time. Events at a shared frame retain queue
+order. Dense automation exceeding 200 events per channel per 4096 frames
+is rejected to prevent late events in Atlantis.
+
+Inspect events without audio, hardware or programs using
+
+```sh
+./rcy-tracker render presets/ninety-six.json --plan-only
+```
+
+With program mappings included, a saved plan can also be rendered directly
+using `./offline/rcy-render take.plan.json fresh-directory --stems`.
+The directory includes the mix, per-channel event traces and requested stems.
+
+### Tests
+
+```sh
+go test -race ./...
+make -C offline test TRACKER=../rcy-tracker
+```
+
+The integration tests generate test pulses in a temporary directory.
+They check frame boundaries, compare stems against Atlantis's CLI, check
+the mix and repeated renders, then compare equivalent 16 and 96 step
+presets through the tracker. Omit TRACKER to test the adapter alone.

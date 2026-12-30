@@ -14,6 +14,14 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "render" {
+		if err := runRender(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	preset := flag.String("preset", "", "pattern preset (name in presets/tracker, or path to .json)")
 	port := flag.String("port", "", "MIDI output port substring (default: auto-detect Volt)")
 	bpmOverride := flag.Float64("bpm", 0, "tempo override")

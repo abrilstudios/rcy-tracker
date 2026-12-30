@@ -1,0 +1,30 @@
+name: Offline render
+on:
+  pull_request:
+    paths:
+      - '*.go'
+      - 'offline/**'
+      - '.github/workflows/offline-render.yml'
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go test -race ./...
+      - run: go build -o rcy-tracker .
+      - uses: actions/checkout@v4
+        with:
+          repository: tnn1t1s/atlantis
+          ref: b153e59eb9f21ebf2a9c3d85aacb5298ccb0bf06
+          path: atlantis
+          persist-credentials: false
+      - run: make -C offline test ATLANTIS=../atlantis TRACKER=../rcy-tracker
