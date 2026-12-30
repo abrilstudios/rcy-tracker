@@ -11,6 +11,25 @@ ahead with a CoreMIDI host-time timestamp, so the driver owns delivery timing â€
 tight enough that hardware retriggers lock to the grid. It can also slave to a
 DAW's MIDI Beat Clock.
 
+## Install
+
+```bash
+curl -L https://github.com/abrilstudios/rcy-tracker/releases/latest/download/rcy-tracker-macos-universal.tar.gz | tar -xz
+cd rcy-tracker
+./rcy-tracker --list-presets
+```
+
+One binary for Apple silicon and Intel Macs. It is not signed: fetched with
+`curl` it runs directly; downloaded in a browser, macOS blocks it until it is
+allowed under System Settings, Privacy & Security.
+
+The presets in `presets/` are compiled into the binary. A bare `--preset` name
+resolves in this order: `--preset-dir` (default `./presets`), the working
+directory, then the built-in presets. Saving a built-in preset writes
+`<name>.json` to the working directory, which the next run loads.
+
+Pushing a tag `v*` builds and publishes a release (`.github/workflows/release.yml`).
+
 ## Build / run
 
 ```bash

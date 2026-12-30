@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>rcy-tracker: a MIDI step sequencer for samplers</title>
+  <meta name="description" content="A terminal step sequencer for macOS that plays chopped breaks into a sampler over MIDI, from JSON patterns.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css?v=1">
+</head>
+<body>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="index.html" class="brand" aria-label="rcy-tracker Home">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>RCY TRACKER</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary Navigation">
+        <a href="index.html#tracker" aria-current="page">Tracker</a>
+        <a href="index.html#timing">Timing</a>
+        <a href="index.html#install">Install</a>
+        <a href="guide.html">Guide</a>
+        <a href="https://github.com/abrilstudios/rcy-tracker" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="hero-grid">
+          <h1 class="hero-title">A step sequencer for samplers</h1>
+          <p class="hero-copy">
+            rcy-tracker is a terminal MIDI step sequencer for macOS. Patterns are edited in the terminal or written as JSON, and are switched per track or by scene during playback. It runs on an internal clock or follows external MIDI clock. Output goes to any CoreMIDI port.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section id="tracker" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2 class="section-title">Tracker</h2>
+        </div>
+
+        <div class="catalog-grid">
+          <article class="product-card">
+            <div class="card-topbar">
+              <span class="card-index">The view</span>
+              <span class="card-price">Terminal · detail of one frame</span>
+            </div>
+
+            <div class="card-stage top">
+              <pre class="terminal" tabindex="0" aria-label="The tracker playing bar 2 of the ninety-six preset"> rcy tracker (go)  PLAY  165 BPM  2x96-grid
+ ninety-six   16 rows/bar   bar 2
+  st  |<span class="t-b">break(ch1) </span>|sub(ch3)
+      |<span class="t-b"> main 1/1  </span>| main 1/1
+ |2.01|<span class="t-b"> k   C3    </span>| a   G#1
+  2.07| .   ---   |<span class="t-d"> |         </span>
+  2.13| h   F3    |<span class="t-d"> |         </span>
+  2.19| .   ---   |<span class="t-d"> |         </span>
+ :2.25|<span class="t-b"> s   D3    </span>|<span class="t-d"> |         </span>
+  2.31| .   ---   |<span class="t-d"> |         </span>
+  2.37|<span class="t-d"> g   E3    </span>|<span class="t-d"> |         </span>
+  2.43| k   C3    | .   ---
+&gt;:2.49| .   ---   | c   C2  ~
+  2.55| k   C3    |<span class="t-d"> |         </span>
+  2.61| h   F3    |<span class="t-d"> |         </span>
+  2.67| .   ---   |<span class="t-d"> |         </span>
+ :2.73|<span class="t-b"> s   D3    </span>|<span class="t-d"> |      ~  </span>
+  2.79| .   ---   |<span class="t-d"> |      ~  </span>
+  2.85|<span class="t-d"> sx3 D3    </span>|<span class="t-d"> |      ~  </span>
+  2.91|<span class="t-b"> sx2 D3    </span>|<span class="t-d"> |      ~  </span></pre>
+            </div>
+
+            <div class="card-body">
+              <div class="card-heading-row">
+                <h3 class="card-name">Terminal view</h3>
+                <span class="card-arch">16 rows per bar</span>
+              </div>
+              <p class="card-subtitle">Each row covers one or more steps, depending on the zoom.</p>
+
+              <ul class="card-specs literal">
+                <li><span class="k">k&nbsp;&nbsp;&nbsp;C3</span><span class="v">A hit on the row&rsquo;s first step</span></li>
+                <li><span class="k">sx3 D3</span><span class="v">Three hits in the row, a roll</span></li>
+                <li><span class="k">|</span><span class="v">The note is still held</span></li>
+                <li><span class="k">~</span><span class="v">A pitch wheel value</span></li>
+              </ul>
+
+              <div class="card-footer">
+                <span class="label">z changes the zoom</span>
+                <a href="guide.html#view" class="inspect-link">The view &rarr;</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="product-card">
+            <div class="card-topbar">
+              <span class="card-index">The pattern</span>
+              <span class="card-price">JSON · One file per preset</span>
+            </div>
+
+            <div class="card-stage top">
+              <pre class="code-block" tabindex="0" aria-label="A track from a preset"><code>{ "name": "break", "channel": 0,
+  "base_note": 60, "velocity": 90, "gate": 0.5,
+  "pieces": {"k": 0, "s": 2},
+  "bars": ["k...s...k.k.s..."],
+  "vel":  ["9...9.....3.9..."],
+  "len":  ["2...2.......2..."] }
+
+{ "name": "sub", "channel": 2,
+  "base_note": 36, "gate": 6,
+  "pieces": {"b": 0},
+  "bars": ["b...............",
+           "................"],
+  "len_at":  {"1:1": 28},
+  "bend_at": {"1:1": 0, "1:9": -2048,
+              "2:1": -4096, "2:13": 0} }</code></pre>
+            </div>
+
+            <div class="card-body">
+              <div class="card-heading-row">
+                <h3 class="card-name">Preset file</h3>
+                <span class="card-arch">96 steps per bar</span>
+              </div>
+              <p class="card-subtitle">One character per step. Velocity and note length are optional rows of the same shape.</p>
+
+              <ul class="card-specs literal">
+                <li><span class="k">bars</span><span class="v">Which piece plays on each step</span></li>
+                <li><span class="k">vel</span><span class="v">Velocity, 1 to 9 per hit</span></li>
+                <li><span class="k">len · len_at</span><span class="v">Note length in steps</span></li>
+                <li><span class="k">bend_at</span><span class="v">Pitch wheel at any step</span></li>
+              </ul>
+
+              <div class="card-footer">
+                <span class="label">These fields are optional</span>
+                <a href="guide.html#preset" class="inspect-link">Preset format &rarr;</a>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="timing" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2 class="section-title">Timing</h2>
+        </div>
+
+        <div class="figure-grid">
+          <div class="figure">
+            <span class="figure-value">0.009 <small>ms</small></span>
+            <span class="figure-label">Spread of note arrivals around the grid (standard deviation).</span>
+          </div>
+          <div class="figure">
+            <span class="figure-value">0.03 <small>ms</small></span>
+            <span class="figure-label">The furthest any one note landed from the grid.</span>
+          </div>
+          <div class="figure">
+            <span class="figure-value">0 <small>ppm</small></span>
+            <span class="figure-label">Tempo error against 165 BPM.</span>
+          </div>
+          <div class="figure">
+            <span class="figure-value">96</span>
+            <span class="figure-label">Steps per bar in the recommended grid. One step is one MIDI clock.</span>
+          </div>
+        </div>
+
+        <p class="guide-note">
+          Measured once, on one Mac (macOS 15.3): sixteenth notes at 165 BPM for about 50 seconds on the internal clock, timed on arrival at a CoreMIDI virtual port. Not measured: hardware interfaces, sampler response, external sync. Notes are sent to CoreMIDI with a host-time timestamp; CoreMIDI schedules the delivery.
+        </p>
+      </div>
+    </section>
+
+    <section id="install" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2 class="section-title">Installation</h2>
+        </div>
+
+        <div class="install-grid">
+          <div class="install-step">
+            <div class="step-num"><span>01</span></div>
+            <h3 class="step-title">Download</h3>
+            <p class="step-desc">
+              Run the command below in Terminal. It downloads the latest release and unpacks it into a folder named <code class="mono">rcy-tracker</code>. The binary runs on Apple silicon and Intel Macs and includes the example presets.
+            </p>
+          </div>
+
+          <div class="install-step">
+            <div class="step-num"><span>02</span></div>
+            <h3 class="step-title">Pick a MIDI port</h3>
+            <p class="step-desc">
+              <code class="mono">./rcy-tracker --list-ports</code> lists the output ports: a hardware interface, or an IAC bus routed to a sampler plugin in a DAW.
+            </p>
+          </div>
+
+          <div class="install-step">
+            <div class="step-num"><span>03</span></div>
+            <h3 class="step-title">Play a preset</h3>
+            <p class="step-desc">
+              <code class="mono">./rcy-tracker --port NAME --preset ninety-six</code> opens the view. Enter starts and stops playback. <code class="mono">--sync</code> follows external MIDI clock.
+            </p>
+          </div>
+        </div>
+
+        <pre class="code-block install-command" tabindex="0" aria-label="Command that downloads and unpacks the latest release"><code>curl -L https://github.com/abrilstudios/rcy-tracker/releases/latest/download/rcy-tracker-macos-universal.tar.gz | tar -xz
+cd rcy-tracker</code></pre>
+
+        <div class="install-actions">
+          <div class="install-meta">
+            <strong>rcy-tracker for macOS</strong>
+            <span>rcy-tracker-macos-universal.tar.gz · Apple silicon and Intel · not signed</span>
+          </div>
+          <div class="cta-group">
+            <a href="https://github.com/abrilstudios/rcy-tracker/releases/latest/download/rcy-tracker-macos-universal.tar.gz" class="btn-primary">Download (.tar.gz)</a>
+            <a href="https://github.com/abrilstudios/rcy-tracker/releases/latest" class="btn-secondary" target="_blank" rel="noopener noreferrer">GitHub Releases &rarr;</a>
+          </div>
+        </div>
+
+        <p class="guide-note">
+          The binary is not signed with an Apple Developer ID. Downloaded with <code class="mono">curl</code> it runs directly. Downloaded in a browser, macOS blocks it on first run: allow it under System Settings &rarr; Privacy &amp; Security &rarr; Open Anyway. To build from source instead, clone the repository and run <code class="mono">CGO_ENABLED=1 go build -o rcy-tracker .</code> with Go installed.
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>RCY TRACKER · MIDI STEP SEQUENCER FOR SAMPLERS · GO + COREMIDI</span>
+      <div class="footer-links">
+        <a href="guide.html">Guide</a>
+        <a href="guide.html#preset">Preset format</a>
+        <a href="https://github.com/abrilstudios/rcy-tracker" target="_blank" rel="noopener noreferrer">Source Code</a>
+      </div>
+    </div>
+  </footer>
+
+</body>
+</html>

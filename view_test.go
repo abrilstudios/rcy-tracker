@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -113,5 +114,48 @@ func TestNinetySixPreset(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A downloaded build has no presets folder beside it: bare names must resolve
+// to the presets compiled into the binary, and a save must land in the working
+// directory, where the next run finds it ahead of the built-in copy.
+func TestBuiltinPresetLoadsWithoutPresetsFolder(t *testing.T) {
+	dir := t.TempDir()
+	old, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(old)
+
+	p, err := loadPreset("ninety-six")
+	if err != nil {
+		t.Fatalf("built-in preset did not load: %v", err)
+	}
+	if p.StepsPerBar != 96 {
+		t.Fatalf("steps per bar = %d, want 96", p.StepsPerBar)
+	}
+	path, err := resolvePresetPath("ninety-six")
+	if err != nil || path != "ninety-six.json" {
+		t.Fatalf("save path = %q, %v; want ninety-six.json in the working directory", path, err)
+	}
+	found := false
+	for _, n := range listPresets() {
+		found = found || n == "ninety-six"
+	}
+	if !found {
+		t.Fatal("built-in preset missing from the list")
+	}
+
+	p.BPM = 123
+	if err := writePreset(path, p); err != nil {
+		t.Fatal(err)
+	}
+	again, err := loadPreset("ninety-six")
+	if err != nil || again.BPM != 123 {
+		t.Fatalf("saved copy not preferred over the built-in: bpm %v, err %v", again.BPM, err)
+	}
+	if _, err := loadPreset("no-such-preset"); err == nil {
+		t.Fatal("unknown preset loaded")
 	}
 }
