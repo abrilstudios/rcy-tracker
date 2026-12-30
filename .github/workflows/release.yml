@@ -42,7 +42,7 @@ jobs:
           lipo -create -output dist/rcy-tracker/rcy-tracker dist/rcy-tracker-arm64 dist/rcy-tracker-amd64
           lipo -info dist/rcy-tracker/rcy-tracker
           dist/rcy-tracker/rcy-tracker --version
-          cp README.md dist/rcy-tracker/
+          cp README.md LICENSE dist/rcy-tracker/
           tar -czf "dist/$ASSET" -C dist rcy-tracker
 
       - name: Publish release

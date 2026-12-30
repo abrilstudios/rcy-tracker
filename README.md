@@ -195,3 +195,8 @@ save but has no keys to edit them. See `presets/accents.json`.
 rcy-tracker is the sequencer engine. The `rcy` repo holds the breakbeat slicer,
 hardware-sampler control, and the curated preset content it loads via
 `--preset-dir`. Loosely coupled by the preset JSON format only.
+
+## Licence
+rcy-tracker is licensed under the GNU Affero General Public License v3.0; see
+[LICENSE](LICENSE). It uses only the Go standard library and macOS CoreMIDI and
+includes no third-party code.
