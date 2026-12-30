@@ -1,10 +1,13 @@
 package main
 
 import (
+	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 )
 
 // PatternSpec is one named pattern in a track's bank (a set of bar glyph-strings).
@@ -374,11 +377,27 @@ func writePreset(path string, p *Preset) error {
 	return os.WriteFile(path, append(data, '\n'), 0o644)
 }
 
-// presetDir is where bare preset names resolve. Override with --preset-dir
-// (e.g. point it at an rcy checkout's presets/tracker). Full .json paths always
-// work regardless of this.
+// presetDir is where bare preset names resolve on disk. Override with
+// --preset-dir (e.g. point it at an rcy checkout's presets/tracker). Full .json
+// paths always work regardless of this.
 var presetDir = "presets"
 
+// builtinPresets are the presets compiled into the binary, so a downloaded
+// build runs without a presets folder beside it. A file on disk with the same
+// name is found first.
+//
+//go:embed presets/*.json
+var builtinPresets embed.FS
+
+func builtinPreset(name string) ([]byte, bool) {
+	data, err := builtinPresets.ReadFile("presets/" + name + ".json")
+	return data, err == nil
+}
+
+// resolvePresetPath returns the file a preset is read from and saved to. The
+// order is: the path as given, presetDir, the working directory, built in. A
+// built-in preset has no file: its path is <name>.json in the working
+// directory, which is where a save writes it and where the next run finds it.
 func resolvePresetPath(nameOrPath string) (string, error) {
 	if filepath.Ext(nameOrPath) == ".json" {
 		if _, err := os.Stat(nameOrPath); err == nil {
@@ -389,7 +408,14 @@ func resolvePresetPath(nameOrPath string) (string, error) {
 	if _, err := os.Stat(cand); err == nil {
 		return cand, nil
 	}
-	return "", fmt.Errorf("no preset %q (looked for %s)", nameOrPath, cand)
+	local := nameOrPath + ".json"
+	if _, err := os.Stat(local); err == nil {
+		return local, nil
+	}
+	if _, ok := builtinPreset(nameOrPath); ok {
+		return local, nil
+	}
+	return "", fmt.Errorf("no preset %q (looked for %s, %s and the built-in presets)", nameOrPath, cand, local)
 }
 
 func loadPreset(nameOrPath string) (*Preset, error) {
@@ -398,6 +424,12 @@ func loadPreset(nameOrPath string) (*Preset, error) {
 		return nil, err
 	}
 	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		// resolvePresetPath named a file that is not there: a built-in preset.
+		if builtin, ok := builtinPreset(nameOrPath); ok {
+			data, err = builtin, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -415,15 +447,28 @@ func loadPreset(nameOrPath string) (*Preset, error) {
 }
 
 func listPresets() []string {
-	entries, err := os.ReadDir(presetDir)
-	if err != nil {
-		return nil
-	}
+	seen := map[string]bool{}
 	var names []string
-	for _, e := range entries {
-		if filepath.Ext(e.Name()) == ".json" {
-			names = append(names, e.Name()[:len(e.Name())-len(".json")])
+	add := func(file string) {
+		if filepath.Ext(file) != ".json" {
+			return
+		}
+		n := file[:len(file)-len(".json")]
+		if !seen[n] {
+			seen[n] = true
+			names = append(names, n)
 		}
 	}
+	if entries, err := os.ReadDir(presetDir); err == nil {
+		for _, e := range entries {
+			add(e.Name())
+		}
+	}
+	if entries, err := builtinPresets.ReadDir("presets"); err == nil {
+		for _, e := range entries {
+			add(e.Name())
+		}
+	}
+	sort.Strings(names)
 	return names
 }

@@ -13,13 +13,17 @@ import (
 	"time"
 )
 
+// version is set by the release build with -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
-	preset := flag.String("preset", "", "pattern preset (name in presets/tracker, or path to .json)")
+	preset := flag.String("preset", "", "pattern preset (a built-in name, a name in --preset-dir, or a path to .json)")
 	port := flag.String("port", "", "MIDI output port substring (default: auto-detect Volt)")
 	bpmOverride := flag.Float64("bpm", 0, "tempo override")
 	handoffMs := flag.Float64("handoff-ms", handoffLeadSec*1000, "how long before its time a note is given to CoreMIDI; a note due within this of a stop still sounds")
 	spbOverride := flag.Int("steps-per-bar", 0, "grid resolution override")
 	listPorts := flag.Bool("list-ports", false, "list MIDI destinations and exit")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	listPre := flag.Bool("list-presets", false, "list pattern presets and exit")
 	sync := flag.Bool("sync", false, "slave to a DAW: receive MIDI Beat Clock on a virtual port 'rcy tracker'")
 	presetDirFlag := flag.String("preset-dir", "", "directory bare preset names resolve in (default: ./presets)")
@@ -28,6 +32,10 @@ func main() {
 		handoffLeadSec = *handoffMs / 1000
 	}
 
+	if *showVersion {
+		fmt.Println("rcy-tracker", version)
+		return
+	}
 	if *presetDirFlag != "" {
 		presetDir = *presetDirFlag
 	}

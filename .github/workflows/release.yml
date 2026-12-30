@@ -1,0 +1,51 @@
+name: Release
+
+# Pushing a tag v* builds one universal macOS binary and publishes it as a
+# GitHub release. The site's install line downloads the latest release.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  # Oldest macOS the binary declares support for. Default: 11.0, the first
+  # release for Apple silicon, so one setting serves both architectures. The
+  # build has only been run on macOS 15; older systems are not tested.
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+  ASSET: rcy-tracker-macos-universal.tar.gz
+
+jobs:
+  release:
+    # cgo and CoreMIDI need the macOS SDK, so this cannot build on Linux.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build universal binary
+        run: |
+          mkdir -p dist/rcy-tracker
+          for arch in arm64 amd64; do
+            CGO_ENABLED=1 GOOS=darwin GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
+              -o "dist/rcy-tracker-$arch" .
+          done
+          lipo -create -output dist/rcy-tracker/rcy-tracker dist/rcy-tracker-arm64 dist/rcy-tracker-amd64
+          lipo -info dist/rcy-tracker/rcy-tracker
+          dist/rcy-tracker/rcy-tracker --version
+          cp README.md dist/rcy-tracker/
+          tar -czf "dist/$ASSET" -C dist rcy-tracker
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "dist/$ASSET" --title "$GITHUB_REF_NAME" --generate-notes

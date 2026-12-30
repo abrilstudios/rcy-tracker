@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>rcy-tracker guide</title>
+  <meta name="description" content="How to write an rcy-tracker preset and play it into a sampler.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css?v=1">
+</head>
+<body>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="index.html" class="brand" aria-label="rcy-tracker Home">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>RCY TRACKER</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary Navigation">
+        <a href="index.html#tracker">Tracker</a>
+        <a href="index.html#timing">Timing</a>
+        <a href="index.html#install">Install</a>
+        <a href="guide.html" aria-current="page">Guide</a>
+        <a href="https://github.com/abrilstudios/rcy-tracker" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="guide">
+    <section class="sheet-header">
+      <div class="container">
+        <div class="sheet-header-grid">
+          <div>
+            <h1 class="sheet-title">Guide</h1>
+            <p class="sheet-subtitle">Preset format, note lengths, external sync and keys.</p>
+          </div>
+          <div class="sheet-purchase-box">
+            <p class="sheet-unified-caption"><strong>Start here:</strong></p>
+            <pre class="code-block"><code>./rcy-tracker --list-presets
+./rcy-tracker --list-ports
+./rcy-tracker --port NAME --preset ninety-six</code></pre>
+            <p class="sheet-unified-caption"><code>ninety-six</code> is built in: a break with a roll, and a sub with long holds and a falling wheel. A save writes <code>ninety-six.json</code> to the current folder, and that file is loaded on the next run.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="grid" class="section">
+      <div class="container guide-grid">
+        <h2 class="section-title">The grid</h2>
+        <div class="guide-body">
+<p>Write presets with <code>"steps_per_bar": 96</code>. Six steps are a sixteenth note.</p>
+<ul class="guide-list">
+<li>A bar is 96 MIDI clocks, so with <code>--sync</code> every step fires on a clock&rsquo;s own timestamp and none is placed by estimate.</li>
+<li>Every note length is a whole number of steps, so every release is sent on its end step and none is predicted.</li>
+<li>96 divides by 16, 24 and 32: straight sixteenths, triplets and thirty-second rolls sit on one grid.</li>
+</ul>
+<p>A preset with no <code>steps_per_bar</code> loads at 16, and coarser grids keep working.</p>
+        </div>
+      </div>
+    </section>
+    <section id="preset" class="section">
+      <div class="container guide-grid">
+        <h2 class="section-title">Preset format</h2>
+        <div class="guide-body">
+<p>A preset is a JSON file: a tempo, a grid and a list of tracks. Each track sends on one MIDI channel. A hit plays the note <code>base_note</code> plus the number its piece stands for.</p>
+<table class="spec-table"><tbody>
+<tr><th scope="row"><code>bars</code></th><td>One string per bar, one character per step. A piece letter is a hit; <code>.</code> is empty.</td></tr>
+<tr><th scope="row"><code>pieces</code></th><td>The letters, and the offset from <code>base_note</code> each one plays.</td></tr>
+<tr><th scope="row"><code>vel</code></th><td>Same shape as <code>bars</code>. <code>1</code> to <code>9</code> set that hit&rsquo;s velocity: level d is MIDI velocity 14 &times; d + 1, so 15 to 127. <code>.</code> keeps the track&rsquo;s <code>velocity</code>.</td></tr>
+<tr><th scope="row"><code>len</code></th><td>Same shape as <code>bars</code>. Note length in whole steps: <code>1</code> to <code>9</code>, then <code>a</code> to <code>z</code> for 10 to 35. <code>.</code> keeps the track&rsquo;s <code>gate</code>.</td></tr>
+<tr><th scope="row"><code>velocity</code></th><td>The track&rsquo;s default velocity. 100 if absent.</td></tr>
+<tr><th scope="row"><code>gate</code></th><td>The track&rsquo;s default note length in steps. Absent or 0 means no note-off is sent.</td></tr>
+<tr><th scope="row"><code>len_at</code></th><td>Lengths by position, as numbers: <code>{"1:1": 28}</code>. A length can be a fraction, or longer than the pattern.</td></tr>
+<tr><th scope="row"><code>bend_at</code></th><td>Pitch wheel values by position, -8192 to 8191, 0 at centre. A step needs no hit to carry one.</td></tr>
+</tbody></table>
+<p>Positions are <code>"bar:step"</code>, both counted from 1. A position outside the pattern, a length that is not positive or a bend out of range stops the preset from loading, with a message naming the track and pattern.</p>
+<p>All of these but <code>bars</code> and <code>pieces</code> are optional. A preset without them plays every hit at velocity 100 with no note-off.</p>
+<pre class="code-block" tabindex="0" aria-label="A track with accents and note lengths"><code>{ "name": "break", "channel": 0, "base_note": 60, "velocity": 90, "gate": 0.5,
+  "pieces": {"k": 0, "s": 2},
+  "bars": ["k...s...k.k.s..."],
+  "vel":  ["9...9.....3.9..."],
+  "len":  ["2...2.......2..."] }</code></pre>
+<p>A track can also hold a bank of named patterns, and a scene records which pattern each track plays. See <code>presets/example.json</code>.</p>
+        </div>
+      </div>
+    </section>
+    <section id="lengths" class="section">
+      <div class="container guide-grid">
+        <h2 class="section-title">Note lengths</h2>
+        <div class="guide-body">
+<p>The note-off is timed differently for whole-step and fractional lengths.</p>
+<table class="spec-table"><tbody>
+<tr><th scope="row">Whole steps</th><td>The note ends when that later step arrives, 1 microsecond before the step. It cannot cut a new note on the same key, whatever the tempo did in between.</td></tr>
+<tr><th scope="row">A fraction</th><td>The end is predicted at the note-on as length times the current step duration. If the tempo speeds up during the note, the end can fall after the next note-on.</td></tr>
+<tr><th scope="row">Same key again</th><td>A key holds one note at a time. When a hit lands on a key that is still held, the earlier note is released just before the new attack, and the new note runs its full length.</td></tr>
+</tbody></table>
+<p>At 96 steps per bar, sixteenths, triplets and thirty-seconds are all whole steps.</p>
+        </div>
+      </div>
+    </section>
+    <section id="sync" class="section">
+      <div class="container guide-grid">
+        <h2 class="section-title">Sync to a DAW</h2>
+        <div class="guide-body">
+<pre class="code-block" tabindex="0" aria-label="Command to follow MIDI clock"><code>./rcy-tracker --port NAME --preset ninety-six --sync</code></pre>
+<p>This opens a MIDI destination named <code>rcy tracker</code>. Route the DAW&rsquo;s MIDI clock to it. The DAW then controls transport and tempo. Bars are 4/4: 96 clocks.</p>
+<p>Grids that divide 96 fire on the clock&rsquo;s own timestamp. Other grids keep the right bar length: a step between two clocks fires that fraction of a clock after the earlier one, so its timing is an estimate.</p>
+        </div>
+      </div>
+    </section>
+    <section id="stopping" class="section">
+      <div class="container guide-grid">
+        <h2 class="section-title">Stopping</h2>
+        <div class="guide-body">
+<p>Stop sends a note-off for every key that is sounding, centres any pitch wheel left bent, and then sends all-notes-off on each channel in use.</p>
+<p>Events are given to CoreMIDI 10 ms before their time (<code>--handoff-ms</code>). A note due within that time of the stop has already left and cannot be recalled; it is followed at once by its note-off.</p>
+        </div>
+      </div>
+    </section>
+    <section id="view" class="section">
+      <div class="container guide-grid">
+        <h2 class="section-title">The view</h2>
+        <div class="guide-body">
+<p>The terminal view displays playback. Velocity, length and wheel values are edited in the JSON file.</p>
+<table class="spec-table"><tbody>
+<tr><th scope="row"><code>&nbsp;k&nbsp;&nbsp;&nbsp;C3</code></th><td>A hit on the row&rsquo;s first step.</td></tr>
+<tr><th scope="row"><code>&nbsp;k+3&nbsp;C3</code></th><td>A hit three steps into the row.</td></tr>
+<tr><th scope="row"><code>&nbsp;sx3&nbsp;D3</code></th><td>Three hits in the row, a roll.</td></tr>
+<tr><th scope="row"><code>&nbsp;|</code></th><td>The note above is still held.</td></tr>
+<tr><th scope="row"><code>~</code></th><td>A pitch wheel value.</td></tr>
+<tr><th scope="row">Bold, dim</th><td>Accents (velocity 113 and up) are bold. Ghost notes (57 and down) are dim.</td></tr>
+</tbody></table>
+<p>Only the bars and tracks that fit the terminal are drawn. The window follows the playhead while playing and the cursor when stopped.</p>
+        </div>
+      </div>
+    </section>
+    <section id="keys" class="section">
+      <div class="container guide-grid">
+        <h2 class="section-title">Keys</h2>
+        <div class="guide-body">
+<table class="spec-table"><tbody>
+<tr><th scope="row"><code>enter</code></th><td>Play or stop.</td></tr>
+<tr><th scope="row"><code>z</code></th><td>Change the zoom, down to one row per step.</td></tr>
+<tr><th scope="row">arrows, <code>h j k l</code></th><td>Move the cursor.</td></tr>
+<tr><th scope="row"><code>1</code>-<code>9</code>, <code>a</code>-<code>g</code></th><td>Place a piece on the cursor step. <code>space</code> clears it.</td></tr>
+<tr><th scope="row"><code>[</code> <code>]</code></th><td>Change the cursor track&rsquo;s pattern. <code>{</code> <code>}</code> change the scene.</td></tr>
+<tr><th scope="row"><code>n</code></th><td>Copy the active pattern into a new slot.</td></tr>
+<tr><th scope="row"><code>m</code></th><td>Mute the cursor track.</td></tr>
+<tr><th scope="row"><code>+</code> <code>-</code></th><td>Tempo.</td></tr>
+<tr><th scope="row"><code>s</code>, <code>q</code></th><td>Save. Quit.</td></tr>
+</tbody></table>
+<p>Saving from the view preserves velocity, length and wheel values.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>RCY TRACKER · MIDI STEP SEQUENCER FOR SAMPLERS · GO + COREMIDI</span>
+      <div class="footer-links">
+        <a href="guide.html">Guide</a>
+        <a href="guide.html#preset">Preset format</a>
+        <a href="https://github.com/abrilstudios/rcy-tracker" target="_blank" rel="noopener noreferrer">Source Code</a>
+      </div>
+    </div>
+  </footer>
+
+</body>
+</html>
