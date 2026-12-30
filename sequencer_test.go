@@ -122,20 +122,34 @@ func TestSyncTransport(t *testing.T) {
 	ch := make(chan clockEvent, 512)
 	go seq.RunSync(ch)
 
-	send := func(ev clockEvent) { ch <- ev; time.Sleep(time.Millisecond) }
-	send(clockEvent{status: 0xFA})
-	if !seq.Playing() {
+	// RunSync reads the channel on its own goroutine, so each check waits for
+	// the state it expects instead of sleeping a fixed time: a fixed 1 ms per
+	// event was too short on a loaded CI runner. syncTestWait bounds the wait;
+	// 2 s is far beyond any healthy run and only ends a test that would hang.
+	const syncTestWait = 2 * time.Second
+	waitFor := func(cond func() bool) bool {
+		deadline := time.Now().Add(syncTestWait)
+		for !cond() {
+			if time.Now().After(deadline) {
+				return false
+			}
+			time.Sleep(time.Millisecond)
+		}
+		return true
+	}
+	ch <- clockEvent{status: 0xFA}
+	if !waitFor(seq.Playing) {
 		t.Fatal("not playing after FA")
 	}
 	// 25 clocks: ticks 0..24 -> step boundaries at 0, 12, 24 -> step index 2.
 	for i := 0; i < 25; i++ {
-		send(clockEvent{status: 0xF8})
+		ch <- clockEvent{status: 0xF8}
 	}
-	if got := seq.Step(); got != 2 {
-		t.Errorf("after 25 clocks expected step 2, got %d", got)
+	if !waitFor(func() bool { return seq.Step() == 2 }) {
+		t.Errorf("after 25 clocks expected step 2, got %d", seq.Step())
 	}
-	send(clockEvent{status: 0xFC})
-	if seq.Playing() {
+	ch <- clockEvent{status: 0xFC}
+	if !waitFor(func() bool { return !seq.Playing() }) {
 		t.Error("still playing after FC")
 	}
 	close(ch)
